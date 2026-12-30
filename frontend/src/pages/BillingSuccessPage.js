@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { CheckCircle2, XCircle, ArrowRight, Sparkles, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useSubscription } from "@/context/SubscriptionContext";
+import { BackButton } from "@/components/BackButton";
 import { Button } from "@/components/ui/button";
 
 const POLL_INTERVAL_MS = 2000;
@@ -12,7 +13,7 @@ const MAX_ATTEMPTS = 15; // ~30s total
 
 export default function BillingSuccessPage() {
   const [params] = useSearchParams();
-  const sessionId = params.get("session_id");
+  const sessionId = params.get("session_id") || params.get("cf_order_id");
   const nav = useNavigate();
   const { refresh } = useSubscription();
 
@@ -27,19 +28,19 @@ export default function BillingSuccessPage() {
     const poll = async () => {
       attempts += 1;
       try {
-        const { data } = await api.get(`/payments/status/${sessionId}`);
+        const { data } = await api.get(`/payments/status/${encodeURIComponent(sessionId)}`);
         setDetail(data);
-        if (data.payment_status === "paid") {
+        if (data.payment_status === "paid" || data.status === "completed") {
           setStatus("success");
           toast.success(`Welcome to ${data.plan_id?.toUpperCase()}!`);
           refresh();
           return;
         }
-        if (["expired", "failed"].includes(data.payment_status) || ["expired", "failed"].includes(data.status)) {
+        if (["expired", "failed", "cancelled"].includes(data.payment_status) || ["expired", "failed"].includes(data.status)) {
           setStatus("failed");
           return;
         }
-      } catch (e) {
+      } catch {
         /* transient — keep polling */
       }
       if (attempts >= MAX_ATTEMPTS) {
@@ -64,18 +65,21 @@ export default function BillingSuccessPage() {
       >
         <div className="absolute inset-0 hero-glow pointer-events-none" />
         <div className="relative">
+          <div className="flex justify-start mb-4">
+            <BackButton fallbackTo="/pricing" testId="billing-success-back-btn" />
+          </div>
           {status === "polling" && (
             <>
               <Loader2 className="h-10 w-10 text-primary animate-spin mx-auto" />
               <h1 className="mt-4 font-display font-semibold text-2xl">Confirming your payment…</h1>
-              <p className="mt-2 text-sm text-muted-foreground">This usually takes a few seconds.</p>
+              <p className="mt-2 text-sm text-muted-foreground">Verifying transaction with the payment gateway.</p>
             </>
           )}
           {status === "success" && (
             <>
               <CheckCircle2 className="h-12 w-12 text-[hsl(var(--success))] mx-auto" />
               <h1 className="mt-4 font-display font-semibold text-2xl">Welcome to {detail?.plan_id?.toUpperCase() || "the plan"}!</h1>
-              <p className="mt-2 text-sm text-muted-foreground">Your plan is active. Enjoy the new capacity.</p>
+              <p className="mt-2 text-sm text-muted-foreground">Your payment was verified and your plan is now active.</p>
               <div className="mt-5 flex flex-col gap-2">
                 <Button onClick={() => nav("/dashboard")} data-testid="billing-success-continue">
                   <Sparkles className="h-4 w-4 mr-2" /> Go to dashboard
@@ -88,7 +92,7 @@ export default function BillingSuccessPage() {
             <>
               <XCircle className="h-12 w-12 text-[hsl(var(--danger))] mx-auto" />
               <h1 className="mt-4 font-display font-semibold text-2xl">Payment not completed</h1>
-              <p className="mt-2 text-sm text-muted-foreground">Your card wasn't charged. You can try again anytime.</p>
+              <p className="mt-2 text-sm text-muted-foreground">Your payment was not verified or was cancelled.</p>
               <div className="mt-5 flex flex-col gap-2">
                 <Button onClick={() => nav("/pricing")}>Try again</Button>
                 <Button variant="outline" onClick={() => nav("/dashboard")}>Back to dashboard</Button>
@@ -99,7 +103,7 @@ export default function BillingSuccessPage() {
             <>
               <Loader2 className="h-10 w-10 text-muted-foreground mx-auto" />
               <h1 className="mt-4 font-display font-semibold text-2xl">Still processing…</h1>
-              <p className="mt-2 text-sm text-muted-foreground">Your payment may still be confirming. You can safely close this page — we'll upgrade you as soon as it clears.</p>
+              <p className="mt-2 text-sm text-muted-foreground">Your payment may still be confirming via webhook. We'll upgrade your account as soon as it clears.</p>
               <div className="mt-5">
                 <Button variant="outline" onClick={() => nav("/dashboard")}>Back to dashboard</Button>
               </div>

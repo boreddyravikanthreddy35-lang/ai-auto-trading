@@ -1,50 +1,25 @@
 """
-Payments + subscription plan service.
-Uses emergentintegrations.payments.stripe.checkout (Flow B — shared Emergent sandbox).
+Subscription plans & real multi-gateway billing API (/api/payments/* + /api/webhook/stripe).
 
-Key design:
-- Plan mapping is SERVER-SIDE (see services.plans). Client only sends plan_id + origin_url.
-- `payment_transactions` row is inserted BEFORE checkout redirect (status=initiated, payment_status=pending).
-- On successful payment, the user's `plan` field is upgraded; expiry set to 30 days out.
-- All routes under /api prefix.
+Supports real checkout & cryptographic/API verification via:
+  - Stripe Checkout (USD)
+  - Razorpay Orders + Checkout (INR)
+  - Cashfree PG Orders + Checkout (INR)
 """
-import os
-import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+import json
+from datetime import datetime, timezone
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-try:
-    from emergentintegrations.payments.stripe.checkout import (
-        StripeCheckout, CheckoutSessionRequest,
-    )
-except Exception:  # pragma: no cover - optional dependency for local runs
-    class CheckoutSessionRequest:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-
-    class StripeCheckout:
-        def __init__(self, *args, **kwargs):
-            self.api_key = kwargs.get("api_key")
-            self.webhook_url = kwargs.get("webhook_url")
-
-        async def create_checkout_session(self, req):
-            raise RuntimeError("Stripe integration unavailable")
-
-        async def get_checkout_status(self, session_id):
-            raise RuntimeError("Stripe integration unavailable")
-
-        async def handle_webhook(self, payload, sig):
-            raise RuntimeError("Stripe integration unavailable")
-
+from services import payment_gateway as pg
 from services.auth import current_user, optional_user
 from services.plans import PLANS, PAID_PLAN_IDS, public_all, public_plan, get_plan
+from services.user_settings_service import render_invoice_html
 
 router = APIRouter(prefix="/payments", tags=["payments"])
-
-STRIPE_API_KEY = os.environ.get("STRIPE_API_KEY", "sk_test_emergent")
 
 
 def _db():
@@ -52,187 +27,258 @@ def _db():
     return _database
 
 
-def _now():
+def _now() -> datetime:
     return datetime.now(tz=timezone.utc)
 
 
-def _stripe(host_url: str) -> StripeCheckout:
-    webhook_url = f"{host_url.rstrip('/')}/api/webhook/stripe"
-    return StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+def _handle_gateway_error(exc: Exception):
+    if isinstance(exc, pg.PaymentConfigError):
+        raise HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, pg.PaymentVerificationError):
+        raise HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, pg.PaymentGatewayError):
+        raise HTTPException(status_code=502, detail=str(exc))
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=400, detail=str(exc))
+    raise HTTPException(status_code=500, detail=f"Payment error: {exc}")
 
 
 class CheckoutRequest(BaseModel):
     plan_id: str = Field(..., description="pro | elite")
-    origin_url: str = Field(..., description="e.g. window.location.origin")
+    origin_url: str = Field(..., description="e.g. http://localhost:3000")
+    gateway: Literal["stripe", "razorpay", "cashfree"] = Field("stripe", description="Payment gateway")
+    customer_phone: Optional[str] = "9999999999"
 
 
-# ---- Public endpoints -----------------------------------------------------
+class VerifyPlanRazorpayRequest(BaseModel):
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+
+
+class VerifyPlanCashfreeRequest(BaseModel):
+    order_id: str
+
 
 @router.get("/plans")
 async def list_plans():
-    return {"plans": public_all()}
+    plans = public_all()
+    for p in plans:
+        p["price_inr"] = round(float(p["price_monthly"]) * pg.INR_PER_USDT, 2)
+    return {"plans": plans, "inr_per_usdt": pg.INR_PER_USDT}
 
 
 @router.get("/subscription")
 async def my_subscription(user: Optional[Dict[str, Any]] = Depends(optional_user)):
-    """Return Unlimited Elite plan for all users (No subscription restrictions)."""
-    user_id = user["id"] if user else "demo-user"
-    plan = get_plan("elite")
-    
-    # Count today's signals for display
+    """Return the user's real active subscription from db.subscriptions (defaults to Free)."""
+    if not user:
+        free_plan = get_plan("free")
+        return {
+            "plan": public_plan(free_plan),
+            "plan_id": "free",
+            "expires_at": None,
+            "status": "free",
+            "usage": {
+                "signals_today": 0,
+                "signals_limit": free_plan["limits"]["signals_per_day"],
+                "active_bots": 0,
+                "max_bots": free_plan["limits"]["max_bots"],
+                "testnet": free_plan["limits"]["testnet"],
+            },
+        }
+
+    user_id = user["id"]
+    db = _db()
+    plan_id = "free"
+    expires_at: Optional[str] = None
+    sub_status = "free"
+
+    try:
+        sub = await db.subscriptions.find_one({"user_id": user_id}, {"_id": 0})
+        if sub and sub.get("plan_id") in PAID_PLAN_IDS:
+            exp_raw = sub.get("expires_at")
+            is_active = True
+            if exp_raw:
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                    if exp_dt <= _now():
+                        is_active = False
+                except Exception:
+                    pass
+            if is_active:
+                plan_id = sub["plan_id"]
+                expires_at = exp_raw
+                sub_status = "active"
+            else:
+                sub_status = "expired"
+    except Exception:
+        pass
+
+    plan = get_plan(plan_id) or get_plan("free")
     today_key = _now().strftime("%Y-%m-%d")
     try:
-        signals_today = await _db().signal_runs.count_documents({
+        signals_today = await db.signal_runs.count_documents({
             "user_id": user_id,
             "created_at": {"$regex": f"^{today_key}"},
         })
-        active_bots = await _db().bots.count_documents({"user_id": user_id, "active": True})
+        active_bots = await db.bots.count_documents({"user_id": user_id, "active": True})
     except Exception:
         signals_today = 0
         active_bots = 0
 
     return {
         "plan": public_plan(plan),
-        "plan_id": "elite",
-        "expires_at": None,
-        "status": "unlimited",
+        "plan_id": plan["id"],
+        "expires_at": expires_at,
+        "status": sub_status,
         "usage": {
             "signals_today": signals_today,
-            "signals_limit": -1,
+            "signals_limit": plan["limits"]["signals_per_day"],
             "active_bots": active_bots,
-            "max_bots": -1,
-            "testnet": True,
+            "max_bots": plan["limits"]["max_bots"],
+            "testnet": plan["limits"]["testnet"],
         },
     }
 
 
 @router.post("/checkout")
-async def create_checkout(req: CheckoutRequest, request: Request, user: Dict[str, Any] = Depends(current_user)):
+async def create_checkout(
+    req: CheckoutRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
     if req.plan_id not in PAID_PLAN_IDS:
         raise HTTPException(status_code=400, detail=f"plan_id must be one of {PAID_PLAN_IDS}")
+
     plan = PLANS[req.plan_id]
-
     origin = req.origin_url.rstrip("/")
-    success_url = f"{origin}/billing/success?session_id={{CHECKOUT_SESSION_ID}}"
-    cancel_url = f"{origin}/billing/cancel"
-
-    host_url = str(request.base_url).rstrip("/")
-    stripe_checkout = _stripe(host_url)
-
-    # SERVER-SIDE price. Amount as float. currency lowercase.
-    checkout_req = CheckoutSessionRequest(
-        amount=float(plan["price_monthly"]),
-        currency=plan["currency"],
-        success_url=success_url,
-        cancel_url=cancel_url,
-        metadata={
-            "user_id": str(user["id"]),
-            "user_email": str(user.get("email", "")),
-            "plan_id": plan["id"],
-            "plan_name": plan["name"],
-        },
-    )
+    db = _db()
 
     try:
-        session = await stripe_checkout.create_checkout_session(checkout_req)
+        if req.gateway == "razorpay":
+            amount_inr = round(float(plan["price_monthly"]) * pg.INR_PER_USDT, 2)
+            return await pg.create_razorpay_order(
+                db=db,
+                user_id=user["id"],
+                amount_inr=amount_inr,
+                receipt_prefix=f"sub_{plan['id']}",
+                purpose="subscription",
+                plan_id=plan["id"],
+                notes={"plan_name": plan["name"], "user_email": user.get("email", "")},
+            )
+
+        if req.gateway == "cashfree":
+            amount_inr = round(float(plan["price_monthly"]) * pg.INR_PER_USDT, 2)
+            return await pg.create_cashfree_order(
+                db=db,
+                user_id=user["id"],
+                customer_email=user.get("email", ""),
+                customer_name=user.get("name", "Trader"),
+                customer_phone=req.customer_phone or "9999999999",
+                amount_inr=amount_inr,
+                return_url=f"{origin}/billing/success?cf_order_id={{order_id}}",
+                purpose="subscription",
+                plan_id=plan["id"],
+            )
+
+        # Default: Stripe Checkout
+        return await pg.create_stripe_checkout_session(
+            db=db,
+            user_id=user["id"],
+            user_email=user.get("email", ""),
+            amount_usd=float(plan["price_monthly"]),
+            product_name=f"SignalForge {plan['name']} Plan (Monthly)",
+            success_url=f"{origin}/billing/success?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{origin}/billing/cancel",
+            purpose="subscription",
+            plan_id=plan["id"],
+        )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Stripe error: {e}")
-
-    # Persist BEFORE the redirect
-    now = _now().isoformat()
-    doc = {
-        "id": str(uuid.uuid4()),
-        "session_id": session.session_id,
-        "user_id": user["id"],
-        "plan_id": plan["id"],
-        "amount": float(plan["price_monthly"]),
-        "currency": plan["currency"],
-        "status": "initiated",
-        "payment_status": "pending",
-        "metadata": {"user_id": str(user["id"]), "plan_id": plan["id"]},
-        "created_at": now,
-        "updated_at": now,
-    }
-    await _db().payment_transactions.insert_one(dict(doc))
-
-    return {
-        "checkout_url": session.url,
-        "session_id": session.session_id,
-        "plan_id": plan["id"],
-        "amount": plan["price_monthly"],
-    }
+        _handle_gateway_error(e)
 
 
-async def _apply_paid_upgrade(user_id: str, plan_id: str, session_id: str):
-    """Idempotently upgrade the user's subscription based on a paid session."""
-    tx = await _db().payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
+@router.post("/razorpay/verify")
+async def verify_plan_razorpay(
+    req: VerifyPlanRazorpayRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    try:
+        res = await pg.process_successful_payment(
+            db=_db(),
+            user_id=user["id"],
+            order_id=req.razorpay_order_id,
+            payment_id=req.razorpay_payment_id,
+            signature=req.razorpay_signature,
+        )
+        return {"status": "ok", **res}
+    except Exception as e:
+        _handle_gateway_error(e)
+
+
+@router.post("/cashfree/verify")
+async def verify_plan_cashfree(
+    req: VerifyPlanCashfreeRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    try:
+        res = await pg.verify_and_settle_cashfree_order(
+            _db(),
+            order_id=req.order_id,
+            fallback_user_id=user["id"],
+        )
+        return {"status": "ok", **res}
+    except Exception as e:
+        _handle_gateway_error(e)
+
+
+@router.get("/invoice/{session_id}")
+async def download_invoice(
+    session_id: str,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Download an HTML printable invoice for a user-owned payment transaction."""
+    db = _db()
+    tx = await db.payment_transactions.find_one(
+        {"session_id": session_id, "user_id": user["id"]}, {"_id": 0}
+    )
     if not tx:
-        return
-    if tx.get("applied_to_subscription"):
-        return
-    expires = _now() + timedelta(days=30)
-    await _db().subscriptions.update_one(
-        {"user_id": user_id},
-        {"$set": {
-            "user_id": user_id,
-            "plan_id": plan_id,
-            "activated_at": _now().isoformat(),
-            "expires_at": expires.isoformat(),
-            "latest_session_id": session_id,
-            "updated_at": _now().isoformat(),
-        }},
-        upsert=True,
+        tx = await db.payment_transactions.find_one(
+            {"id": session_id, "user_id": user["id"]}, {"_id": 0}
+        )
+    if not tx:
+        raise HTTPException(status_code=404, detail="Invoice transaction not found")
+    u_doc = await db.users.find_one({"id": user["id"]}, {"_id": 0}) or user
+    html = render_invoice_html(tx, u_doc)
+    return HTMLResponse(
+        content=html,
+        headers={"Content-Disposition": f'attachment; filename="signalforge-invoice-{session_id[:12]}.html"'},
     )
-    await _db().payment_transactions.update_one(
-        {"session_id": session_id},
-        {"$set": {"applied_to_subscription": True, "applied_at": _now().isoformat()}},
-    )
-    await _db().notifications.insert_one({
-        "id": str(uuid.uuid4()),
-        "user_id": user_id,
-        "kind": "billing",
-        "title": f"Welcome to {plan_id.title()}!",
-        "body": f"Your {plan_id.title()} plan is active. Renews {expires.strftime('%b %d, %Y')}.",
-        "payload": {"plan_id": plan_id, "session_id": session_id},
-        "read": False,
-        "created_at": _now().isoformat(),
-    })
 
 
 @router.get("/status/{session_id}")
-async def get_status(session_id: str, request: Request):
-    """Polling endpoint. Unauthenticated per playbook rules — only returns limited fields."""
-    tx = await _db().payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
+async def get_status(session_id: str):
+    """Verify & return billing session status for Stripe, Cashfree, or Razorpay."""
+    db = _db()
+    tx = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
     if not tx:
         raise HTTPException(status_code=404, detail="Transaction not found")
 
-    # If not paid yet, ask Stripe directly (webhook fallback)
     if tx.get("payment_status") != "paid":
+        gateway = ((tx.get("metadata") or {}).get("gateway") or "").upper()
         try:
-            host_url = str(request.base_url).rstrip("/")
-            stripe_checkout = _stripe(host_url)
-            status = await stripe_checkout.get_checkout_status(session_id)
-            if status.payment_status == "paid" or status.status == "complete":
-                await _db().payment_transactions.update_one(
-                    {"session_id": session_id, "payment_status": {"$ne": "paid"}},
-                    {"$set": {
-                        "status": "completed",
-                        "payment_status": "paid",
-                        "amount_total": (status.amount_total or 0) / 100.0 if status.amount_total else tx["amount"],
-                        "updated_at": _now().isoformat(),
-                    }},
-                )
-                tx = await _db().payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
-                # Apply upgrade using metadata (idempotent)
-                await _apply_paid_upgrade(user_id=tx["user_id"], plan_id=tx["plan_id"], session_id=session_id)
+            if gateway == "CASHFREE" or session_id.startswith("cf_"):
+                await pg.verify_and_settle_cashfree_order(db, session_id, fallback_user_id=tx.get("user_id"))
+            elif gateway == "STRIPE" or session_id.startswith("cs_"):
+                await pg.verify_and_settle_stripe_session(db, session_id, fallback_user_id=tx.get("user_id"))
         except Exception:
-            pass  # transient, fall through to DB state
+            pass
+        tx = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0}) or tx
 
     return {
         "session_id": tx["session_id"],
-        "status": tx["status"],
-        "payment_status": tx["payment_status"],
+        "status": tx.get("status"),
+        "payment_status": tx.get("payment_status"),
         "plan_id": tx.get("plan_id"),
+        "gateway": (tx.get("metadata") or {}).get("gateway", "STRIPE"),
     }
 
 
@@ -242,49 +288,45 @@ async def payment_history(user: Dict[str, Any] = Depends(current_user), limit: i
     return {"transactions": await cur.to_list(limit)}
 
 
-# ---- Webhook (Flow B path: /api/webhook/stripe) ---------------------------
+# ---- Stripe Webhook (/api/webhook/stripe) -----------------------------------
 
-webhook_router = APIRouter(tags=["payments"])  # NOT prefixed with /payments
+webhook_router = APIRouter(tags=["payments"])
 
 
 @webhook_router.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
-    payload = await request.body()
+    raw_body = await request.body()
     sig = request.headers.get("Stripe-Signature", "")
-    host_url = str(request.base_url).rstrip("/")
-    stripe_checkout = _stripe(host_url)
+    if not pg.verify_stripe_webhook_signature(raw_body, sig):
+        raise HTTPException(status_code=400, detail="Invalid Stripe webhook signature")
+
     try:
-        response = await stripe_checkout.handle_webhook(payload, sig)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Webhook error: {e}")
+        event = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Malformed Stripe webhook payload")
 
-    session_id = response.session_id
-    payment_status = response.payment_status
-    metadata = response.metadata or {}
-
+    event_type = event.get("type", "")
+    sess = (event.get("data") or {}).get("object") or {}
+    session_id = sess.get("id")
     if not session_id:
         return {"status": "ignored"}
 
-    tx = await _db().payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
-    if not tx:
-        return {"status": "unknown_session"}
+    if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
+        pay_status = sess.get("payment_status")
+        if pay_status == "paid":
+            meta = sess.get("metadata") or {}
+            amount_total = float(sess.get("amount_total") or 0) / 100.0
+            await pg.settle_verified_payment(
+                _db(),
+                session_id=session_id,
+                gateway="STRIPE",
+                payment_id=str(sess.get("payment_intent") or session_id),
+                verified_amount=amount_total if amount_total > 0 else None,
+                verified_currency=(sess.get("currency") or "usd").upper(),
+                webhook_event=event_type,
+                fallback_user_id=meta.get("user_id"),
+                fallback_purpose=meta.get("purpose", "wallet_deposit"),
+                fallback_plan_id=meta.get("plan_id"),
+            )
 
-    # Idempotent update
-    if tx.get("payment_status") != "paid":
-        await _db().payment_transactions.update_one(
-            {"session_id": session_id, "payment_status": {"$ne": "paid"}},
-            {"$set": {
-                "payment_status": payment_status,
-                "status": "completed" if payment_status == "paid" else tx.get("status", "initiated"),
-                "webhook_event": response.event_type,
-                "updated_at": _now().isoformat(),
-            }},
-        )
-
-    if payment_status == "paid":
-        user_id = metadata.get("user_id") or tx.get("user_id")
-        plan_id = metadata.get("plan_id") or tx.get("plan_id")
-        if user_id and plan_id:
-            await _apply_paid_upgrade(user_id=user_id, plan_id=plan_id, session_id=session_id)
-
-    return {"status": "ok"}
+    return {"status": "ok", "event": event_type}

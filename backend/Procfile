@@ -1,0 +1,2 @@
+web: WORKER_MODE=api SIGNALFORGE_CLOUD_HOSTED=true SIGNALFORGE_DEPLOY_ENV=cloud uvicorn server:app --host 0.0.0.0 --port ${PORT:-8000}
+worker: WORKER_MODE=worker SIGNALFORGE_CLOUD_HOSTED=true SIGNALFORGE_DEPLOY_ENV=cloud python worker.py

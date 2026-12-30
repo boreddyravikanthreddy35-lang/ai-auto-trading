@@ -4,9 +4,11 @@ import { motion } from "framer-motion";
 import { toast } from "sonner";
 import { TrendingUp, Mail, Lock, UserPlus, User, Zap } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
+import { BackButton } from "@/components/BackButton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
 
 import { getErrorMessage } from "@/lib/api";
 
@@ -18,6 +20,7 @@ export default function SignupPage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [acceptedPolicies, setAcceptedPolicies] = useState(false);
   const [busy, setBusy] = useState(false);
   const googleBtnRef = useRef(null);
 
@@ -82,9 +85,17 @@ export default function SignupPage() {
     e.preventDefault();
     if (busy) return;
     if (password.length < 6) return toast.error("Password must be at least 6 characters");
+    if (!acceptedPolicies) {
+      return toast.error("Please accept the Terms, Privacy Policy, Security Policy, and Risk Disclosure.");
+    }
     setBusy(true);
     try {
-      await signUp(email.trim(), password, name.trim() || null);
+      await signUp(email.trim(), password, name.trim() || null, {
+        accept_terms: true,
+        accept_privacy: true,
+        accept_security: true,
+        acknowledge_risk: true,
+      });
       toast.success("Welcome to SignalForge");
       nav("/dashboard", { replace: true });
     } catch (e) {
@@ -115,7 +126,10 @@ export default function SignupPage() {
         </motion.div>
       </div>
 
-      <div className="flex items-center justify-center px-6 py-12">
+      <div className="flex items-center justify-center px-6 py-12 relative">
+        <div className="absolute top-4 left-4">
+          <BackButton fallbackTo="/" label="Back" testId="signup-back-btn" />
+        </div>
         <form onSubmit={submit} className="w-full max-w-sm space-y-6" data-testid="signup-form">
           <div className="lg:hidden flex items-center gap-2">
             <div className="h-8 w-8 rounded-lg bg-primary/10 border border-primary/30 flex items-center justify-center">
@@ -172,7 +186,28 @@ export default function SignupPage() {
             </div>
           </div>
 
-          <Button type="submit" className="w-full h-11" disabled={busy} data-testid="signup-submit-button">
+          <label
+            htmlFor="signup-policies"
+            className="flex items-start gap-2.5 rounded-lg border border-border bg-card/70 p-3 cursor-pointer hover:border-primary/40 transition-colors"
+          >
+            <Checkbox
+              id="signup-policies"
+              checked={acceptedPolicies}
+              onCheckedChange={(v) => setAcceptedPolicies(Boolean(v))}
+              className="mt-0.5"
+              data-testid="signup-policies-checkbox"
+            />
+            <span className="text-[11px] text-muted-foreground leading-relaxed">
+              I accept the{" "}
+              <Link to="/terms" target="_blank" className="text-primary underline underline-offset-2">Terms of Service</Link>,{" "}
+              <Link to="/privacy" target="_blank" className="text-primary underline underline-offset-2">Privacy Policy</Link>,{" "}
+              <Link to="/security" target="_blank" className="text-primary underline underline-offset-2">Security Policy</Link>, and{" "}
+              <Link to="/risk-disclosure" target="_blank" className="text-primary underline underline-offset-2">Risk Disclosure</Link>.{" "}
+              I understand SignalForge is not responsible for trading profits or losses.
+            </span>
+          </label>
+
+          <Button type="submit" className="w-full h-11" disabled={busy || !acceptedPolicies} data-testid="signup-submit-button">
             {busy ? <><span className="h-4 w-4 border-2 border-primary-foreground border-t-transparent rounded-full animate-spin mr-2" /> Creating…</> : <><UserPlus className="h-4 w-4 mr-2" /> Create account</>}
           </Button>
 

@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { toast } from "sonner";
 import { TrendingUp, Mail, Lock, LogIn, Zap } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
+import { BackButton } from "@/components/BackButton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -109,7 +110,7 @@ export default function LoginPage() {
           <h1 className="font-display font-semibold text-3xl leading-tight">Welcome back to your AI trading desk.</h1>
           <p className="mt-3 text-muted-foreground">Sign in to view market signals, run backtests, and manage your paper portfolio.</p>
           <ul className="mt-8 space-y-3 text-sm text-muted-foreground">
-            <li className="flex items-start gap-2"><span className="text-primary">→</span> Real-time market data from CoinGecko + Kraken.</li>
+            <li className="flex items-start gap-2"><span className="text-primary">→</span> Real-time market data across Global USDT &amp; India INR pairs.</li>
             <li className="flex items-start gap-2"><span className="text-primary">→</span> Claude Sonnet 4.5 and Gemini 2.5 Pro dual-model signals.</li>
             <li className="flex items-start gap-2"><span className="text-primary">→</span> $10,000 paper account included.</li>
           </ul>
@@ -117,7 +118,10 @@ export default function LoginPage() {
       </div>
 
       {/* Form */}
-      <div className="flex items-center justify-center px-6 py-12">
+      <div className="flex items-center justify-center px-6 py-12 relative">
+        <div className="absolute top-4 left-4">
+          <BackButton fallbackTo="/" label="Back" testId="login-back-btn" />
+        </div>
         <form onSubmit={submit} className="w-full max-w-sm space-y-6" data-testid="login-form">
           <div className="lg:hidden flex items-center gap-2">
             <div className="h-8 w-8 rounded-lg bg-primary/10 border border-primary/30 flex items-center justify-center">

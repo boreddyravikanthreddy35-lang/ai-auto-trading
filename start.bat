@@ -8,21 +8,29 @@ echo   Starting all services...
 echo  ========================================
 echo.
 
-:: Start MongoDB
-echo [1/3] Starting MongoDB...
-start "MongoDB" /MIN "C:\Program Files\MongoDB\Server\8.3\bin\mongod.exe" --dbpath "C:\Users\RAVIKANTH\mongodb-data" --port 27017
-timeout /t 3 /nobreak >nul
-echo       MongoDB started on port 27017
+:: Start MongoDB (if installed locally)
+if exist "C:\Program Files\MongoDB\Server\8.3\bin\mongod.exe" (
+    echo [1/3] Starting MongoDB...
+    start "MongoDB" /MIN "C:\Program Files\MongoDB\Server\8.3\bin\mongod.exe" --dbpath "C:\Users\RAVIKANTH\mongodb-data" --port 27017
+    timeout /t 3 /nobreak >nul
+    echo       MongoDB started on port 27017
+) else (
+    echo [1/3] Skipping local MongoDB ^(not found; using configured cloud DB^)
+)
 
 :: Start Backend
 echo [2/3] Starting Backend API...
-start "SignalForge Backend" /MIN cmd /c "cd /d "%~dp0backend" && python -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload"
+if exist "%~dp0backend\.venv\Scripts\python.exe" (
+    start "SignalForge Backend" /D "%~dp0backend" /MIN .venv\Scripts\python.exe -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+) else (
+    start "SignalForge Backend" /D "%~dp0backend" /MIN python -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+)
 timeout /t 5 /nobreak >nul
 echo       Backend started on http://localhost:8000
 
 :: Start Frontend
 echo [3/3] Starting Frontend...
-start "SignalForge Frontend" /MIN cmd /c "cd /d "%~dp0frontend" && npm start"
+start "SignalForge Frontend" /D "%~dp0frontend" /MIN cmd /c "npm start"
 timeout /t 3 /nobreak >nul
 echo       Frontend starting on http://localhost:3000
 

@@ -2,7 +2,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from services.auth import optional_user
+from services.auth import current_user
 from services.continuous_trader import (
     start_continuous_trading,
     pause_continuous_trading,
@@ -39,9 +39,9 @@ class StopTraderRequest(BaseModel):
 @router.post("/start")
 async def start_trading(
     req: StartTraderRequest = StartTraderRequest(),
-    user: Optional[Dict[str, Any]] = Depends(optional_user),
+    user: Dict[str, Any] = Depends(current_user),
 ):
-    user_id = user["id"] if user else "demo-user"
+    user_id = user["id"]
     try:
         config = await start_continuous_trading(
             _db(),
@@ -64,8 +64,8 @@ async def start_trading(
 
 
 @router.post("/pause")
-async def pause_trading(user: Optional[Dict[str, Any]] = Depends(optional_user)):
-    user_id = user["id"] if user else "demo-user"
+async def pause_trading(user: Dict[str, Any] = Depends(current_user)):
+    user_id = user["id"]
     try:
         pause_continuous_trading(user_id)
         return {"status": "ok", "message": "AI trading paused"}
@@ -74,8 +74,8 @@ async def pause_trading(user: Optional[Dict[str, Any]] = Depends(optional_user))
 
 
 @router.post("/resume")
-async def resume_trading(user: Optional[Dict[str, Any]] = Depends(optional_user)):
-    user_id = user["id"] if user else "demo-user"
+async def resume_trading(user: Dict[str, Any] = Depends(current_user)):
+    user_id = user["id"]
     try:
         resume_continuous_trading(user_id)
         return {"status": "ok", "message": "AI trading resumed"}
@@ -86,9 +86,9 @@ async def resume_trading(user: Optional[Dict[str, Any]] = Depends(optional_user)
 @router.post("/stop")
 async def stop_trading(
     req: StopTraderRequest = StopTraderRequest(),
-    user: Optional[Dict[str, Any]] = Depends(optional_user),
+    user: Dict[str, Any] = Depends(current_user),
 ):
-    user_id = user["id"] if user else "demo-user"
+    user_id = user["id"]
     try:
         await stop_continuous_trading(_db(), user_id, req.sell_all)
         return {"status": "ok", "message": "Continuous trading stopped successfully"}
@@ -99,9 +99,9 @@ async def stop_trading(
 @router.post("/sell-now/{symbol}")
 async def sell_now(
     symbol: str,
-    user: Optional[Dict[str, Any]] = Depends(optional_user),
+    user: Dict[str, Any] = Depends(current_user),
 ):
-    user_id = user["id"] if user else "demo-user"
+    user_id = user["id"]
     try:
         result = await sell_position_now(_db(), user_id, symbol)
         return {"status": "ok", "result": result}
@@ -110,8 +110,8 @@ async def sell_now(
 
 
 @router.post("/sell-all")
-async def sell_all(user: Optional[Dict[str, Any]] = Depends(optional_user)):
-    user_id = user["id"] if user else "demo-user"
+async def sell_all(user: Dict[str, Any] = Depends(current_user)):
+    user_id = user["id"]
     try:
         results = await sell_all_positions(_db(), user_id)
         return {"status": "ok", "results": results}
@@ -120,8 +120,8 @@ async def sell_all(user: Optional[Dict[str, Any]] = Depends(optional_user)):
 
 
 @router.get("/dashboard")
-async def get_dashboard(user: Optional[Dict[str, Any]] = Depends(optional_user)):
-    user_id = user["id"] if user else "demo-user"
+async def get_dashboard(user: Dict[str, Any] = Depends(current_user)):
+    user_id = user["id"]
     try:
         data = await get_dashboard_data(_db(), user_id)
         return data
@@ -130,8 +130,8 @@ async def get_dashboard(user: Optional[Dict[str, Any]] = Depends(optional_user))
 
 
 @router.get("/status")
-async def get_status(user: Optional[Dict[str, Any]] = Depends(optional_user)):
-    user_id = user["id"] if user else "demo-user"
+async def get_status(user: Dict[str, Any] = Depends(current_user)):
+    user_id = user["id"]
     try:
         status = get_trader_status(user_id)
         return status

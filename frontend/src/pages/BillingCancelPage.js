@@ -1,6 +1,7 @@
 import React from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { XCircle } from "lucide-react";
+import { BackButton } from "@/components/BackButton";
 import { Button } from "@/components/ui/button";
 
 export default function BillingCancelPage() {
@@ -8,6 +9,9 @@ export default function BillingCancelPage() {
   return (
     <div className="min-h-screen bg-background text-foreground flex items-center justify-center px-6">
       <div className="w-full max-w-md rounded-2xl border border-border bg-card p-8 text-center" data-testid="billing-cancel-card">
+        <div className="flex justify-start mb-4">
+          <BackButton fallbackTo="/pricing" testId="billing-cancel-back-btn" />
+        </div>
         <XCircle className="h-10 w-10 text-muted-foreground mx-auto" />
         <h1 className="mt-4 font-display font-semibold text-2xl">Checkout cancelled</h1>
         <p className="mt-2 text-sm text-muted-foreground">No worries — nothing was charged. You can pick a plan whenever you're ready.</p>

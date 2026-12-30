@@ -160,12 +160,11 @@ async def update_prices(db, user_id: str, price_map: Dict[str, float]) -> None:
 
 
 async def get_open_positions(db, user_id: str) -> List[Dict]:
-    """Get all open positions for user strictly grouped by symbol (1 row per coin)."""
+    """Get all open positions strictly for the specified user grouped by symbol."""
     try:
-        uid = user_id or "default_user"
-        rows = await db.positions.find({"user_id": uid}, {"_id": 0}).to_list(100)
-        if not rows and uid != "default_user":
-            rows = await db.positions.find({"user_id": "default_user"}, {"_id": 0}).to_list(100)
+        if not user_id:
+            return []
+        rows = await db.positions.find({"user_id": user_id}, {"_id": 0}).to_list(100)
 
         by_symbol: Dict[str, Dict] = {}
         for r in rows:

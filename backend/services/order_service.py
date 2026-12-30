@@ -154,6 +154,69 @@ async def reject_order(db, order: Dict, reason: str = "") -> Dict:
     return order
 
 
+async def mark_validated(db, order: Dict) -> Dict:
+    """Emit VALIDATED transition after independent risk validation passes."""
+    try:
+        await db.orders.update_one(
+            {"id": order["id"]},
+            {"$set": {"status": "VALIDATED", "updated_at": _now()}},
+        )
+    except Exception:
+        pass
+    await _emit_event(db, order["id"], order["user_id"], "VALIDATED", order.get("status", "NEW"), "VALIDATED", {"risk_validated": True})
+    order["status"] = "VALIDATED"
+    return order
+
+
+async def mark_submitted(db, order: Dict, exchange_order_id: str = "", client_order_id: str = "") -> Dict:
+    """Emit SUBMITTED transition when sent to execution venue."""
+    try:
+        upd: Dict[str, Any] = {"status": "SUBMITTED", "updated_at": _now()}
+        if exchange_order_id:
+            upd["exchange_order_id"] = exchange_order_id
+        if client_order_id:
+            upd["client_order_id"] = client_order_id
+        await db.orders.update_one({"id": order["id"]}, {"$set": upd})
+    except Exception:
+        pass
+    await _emit_event(db, order["id"], order["user_id"], "SUBMITTED", order.get("status", "VALIDATED"), "SUBMITTED", {"exchange_order_id": exchange_order_id})
+    order["status"] = "SUBMITTED"
+    return order
+
+
+async def mark_partially_filled(db, order: Dict, filled_qty: float, avg_price: float, filled_quote: float = 0.0) -> Dict:
+    """Record PARTIALLY_FILLED state with verified exchange execution data."""
+    try:
+        await db.orders.update_one(
+            {"id": order["id"]},
+            {"$set": {
+                "status": "PARTIALLY_FILLED",
+                "filled_quantity": round(filled_qty, 8),
+                "filled_quote": round(filled_quote, 2),
+                "average_fill_price": round(avg_price, 8),
+                "updated_at": _now(),
+            }},
+        )
+    except Exception:
+        pass
+    await _emit_event(db, order["id"], order["user_id"], "PARTIALLY_FILLED", order.get("status", "OPEN"), "PARTIALLY_FILLED", {"filled_qty": filled_qty, "avg_price": avg_price})
+    order["status"] = "PARTIALLY_FILLED"
+    return order
+
+
+async def mark_expired(db, order: Dict, reason: str = "TTL expired") -> Dict:
+    try:
+        await db.orders.update_one(
+            {"id": order["id"]},
+            {"$set": {"status": "EXPIRED", "updated_at": _now()}},
+        )
+    except Exception:
+        pass
+    await _emit_event(db, order["id"], order["user_id"], "EXPIRED", order.get("status", "OPEN"), "EXPIRED", {"reason": reason})
+    order["status"] = "EXPIRED"
+    return order
+
+
 async def get_order_history(db, user_id: str, limit: int = 50) -> List[Dict]:
     """Get recent orders."""
     try:

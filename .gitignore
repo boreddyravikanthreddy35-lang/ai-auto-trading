@@ -90,4 +90,13 @@ credentials.json
 *.key
 .credentials
 db_local_backup.json
+db_local_backup.json*
 *.local.json
+*.tmp
+*.bak
+.pytest_cache/
+**/.pytest_cache/
+*.log
+build/
+**/build/
+test_reports/pytest/

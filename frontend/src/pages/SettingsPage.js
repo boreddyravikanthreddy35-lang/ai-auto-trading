@@ -1,189 +1,233 @@
-import React, { useEffect, useState } from "react";
-import { toast } from "sonner";
-import { Settings as SettingsIcon, Key, Shield, LogOut, User as UserIcon, PlugZap, CheckCircle2, XCircle } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import {
+  User as UserIcon,
+  CreditCard,
+  Key,
+  Layers,
+  ShieldCheck,
+  Brain,
+  Bell,
+  Shield,
+  BarChart3,
+  Wallet,
+  SlidersHorizontal,
+  OctagonAlert,
+  RefreshCw,
+} from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
-import { useAuth } from "@/context/AuthContext";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { ErrorState } from "@/components/States";
+import { TradingModeBadge, Spinner } from "@/components/settings/shared";
+
+import ProfileSection from "@/components/settings/ProfileSection";
+import BillingSection from "@/components/settings/BillingSection";
+import ExchangeSection from "@/components/settings/ExchangeSection";
+import TradingModeSection from "@/components/settings/TradingModeSection";
+import RiskSection from "@/components/settings/RiskSection";
+import AIConfigSection from "@/components/settings/AIConfigSection";
+import NotificationsSection from "@/components/settings/NotificationsSection";
+import SecuritySection from "@/components/settings/SecuritySection";
+import ReportsSection from "@/components/settings/ReportsSection";
+import WalletSettingsSection from "@/components/settings/WalletSettingsSection";
+import AdvancedSection from "@/components/settings/AdvancedSection";
+import EmergencySection from "@/components/settings/EmergencySection";
+
+const NAV_ITEMS = [
+  { id: "profile", label: "Profile & Account", icon: UserIcon },
+  { id: "billing", label: "Billing & Gateways", icon: CreditCard },
+  { id: "exchanges", label: "Exchange APIs", icon: Key },
+  { id: "trading-mode", label: "Trading Mode", icon: Layers },
+  { id: "risk", label: "Risk Management", icon: ShieldCheck },
+  { id: "ai-config", label: "AI Configuration", icon: Brain },
+  { id: "notifications", label: "Notifications", icon: Bell },
+  { id: "security", label: "Security & Privacy", icon: Shield },
+  { id: "reports", label: "Performance Reports", icon: BarChart3 },
+  { id: "wallet", label: "Wallet & Balances", icon: Wallet },
+  { id: "advanced", label: "Advanced Trading", icon: SlidersHorizontal },
+  { id: "emergency", label: "Emergency Stop", icon: OctagonAlert, danger: true },
+];
 
 export default function SettingsPage() {
-  const { user, signOut } = useAuth();
-  const [settings, setSettings] = useState(null);
-  const [apiKey, setApiKey] = useState("");
-  const [apiSecret, setApiSecret] = useState("");
-  const [enabled, setEnabled] = useState(false);
-  const [error, setError] = useState(null);
-  const [testResult, setTestResult] = useState(null);
-  const [testing, setTesting] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const validTabIds = new Set(NAV_ITEMS.map((n) => n.id));
+  const initialTab = validTabIds.has(searchParams.get("tab")) ? searchParams.get("tab") : "profile";
+  const [activeTab, setActiveTabState] = useState(initialTab);
+  const setActiveTab = useCallback(
+    (tabId) => {
+      setActiveTabState(tabId);
+      setSearchParams(tabId === "profile" ? {} : { tab: tabId }, { replace: true });
+    },
+    [setSearchParams]
+  );
 
-  const load = async () => {
+  useEffect(() => {
+    const t = searchParams.get("tab");
+    if (t && validTabIds.has(t) && t !== activeTab) {
+      setActiveTabState(t);
+    }
+  }, [searchParams]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [dash, setDash] = useState(null);
+  const [strategiesPerf, setStrategiesPerf] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  const loadDashboard = useCallback(async () => {
     setError(null);
     try {
-      const { data } = await api.get("/settings/exchange/binance-testnet");
-      setSettings(data);
-      setEnabled(!!data.enabled);
+      const [dashRes, repRes] = await Promise.all([
+        api.get("/settings/dashboard"),
+        api.get("/settings/reports", { params: { period: "monthly" } }).catch(() => null),
+      ]);
+      setDash(dashRes.data);
+      if (repRes?.data?.strategies) {
+        setStrategiesPerf(repRes.data.strategies);
+      }
     } catch (e) {
-      setError(getErrorMessage(e, "Failed to load settings"));
+      setError(getErrorMessage(e, "Failed to load Settings Dashboard"));
+    } finally {
+      setLoading(false);
     }
-  };
+  }, []);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    loadDashboard();
+  }, [loadDashboard]);
 
-  const save = async () => {
-    if (!apiKey.trim() || !apiSecret.trim()) return toast.error("API key and secret required");
-    try {
-      await api.post("/settings/exchange/binance-testnet", { api_key: apiKey.trim(), api_secret: apiSecret.trim(), enabled });
-      toast.success("Binance testnet keys saved");
-      setApiKey(""); setApiSecret("");
-      load();
-    } catch (e) { toast.error(getErrorMessage(e, "Save failed")); }
-  };
-
-  const clearKeys = async () => {
-    if (!window.confirm("Remove Binance testnet keys?")) return;
-    try {
-      await api.delete("/settings/exchange/binance-testnet");
-      toast.success("Keys removed");
-      setTestResult(null);
-      load();
-    } catch (e) { toast.error("Delete failed"); }
-  };
-
-  const testConnection = async () => {
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const { data } = await api.post("/settings/exchange/binance-testnet/test");
-      setTestResult(data);
-      if (data.status === "ok") toast.success("Testnet reachable & authenticated");
-      else if (data.status === "geo_restricted") toast.error("Testnet is geo-restricted from this deployment");
-      else toast.error(`Testnet error: ${data.error || "unknown"}`);
-    } catch (e) {
-      toast.error(e?.response?.data?.detail || "Test failed");
-    } finally { setTesting(false); }
-  };
+  const settings = dash?.settings || {};
+  const emergencyActive = Boolean(settings?.risk_management?.emergency_stop_active);
+  const activeMode = settings?.trading_mode?.mode || "PAPER";
 
   return (
-    <div className="px-4 md:px-6 lg:px-8 py-6 pb-24 max-w-3xl">
-      <div className="mb-6">
-        <h1 className="font-display font-semibold text-2xl md:text-3xl tracking-tight">Settings</h1>
-        <p className="text-sm text-muted-foreground mt-1">Manage your account and exchange integration.</p>
-      </div>
-
-      <div className="space-y-6">
-        {/* Profile */}
-        <section className="rounded-xl border border-border bg-card p-5">
-          <div className="flex items-center gap-2">
-            <UserIcon className="h-4 w-4 text-primary" />
-            <div className="font-display font-semibold">Profile</div>
-          </div>
-          <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-            <Row label="Name" value={user?.name || "—"} />
-            <Row label="Email" value={user?.email} />
-            <Row label="Provider" value={user?.provider?.toUpperCase() || "EMAIL"} />
-            <Row label="Member since" value={user?.created_at ? new Date(user.created_at).toLocaleDateString() : "—"} />
-          </div>
-          <div className="mt-4">
-            <Button variant="outline" onClick={signOut} data-testid="settings-logout-btn"><LogOut className="h-4 w-4 mr-2" /> Sign out</Button>
-          </div>
-        </section>
-
-        {/* Binance Testnet */}
-        <section className="rounded-xl border border-border bg-card p-5" data-testid="binance-testnet-panel">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Key className="h-4 w-4 text-primary" />
-              <div className="font-display font-semibold">Binance Testnet Integration</div>
-            </div>
-            {settings?.configured ? (
-              <Badge variant="outline" className={settings.enabled ? "text-[hsl(var(--success))] border-[hsl(var(--success))]/40" : "text-muted-foreground"}>
-                {settings.enabled ? "Enabled" : "Configured"}
+    <div className="px-4 md:px-6 lg:px-8 py-6 pb-24 max-w-[1400px] mx-auto space-y-5">
+      {/* Header Bar */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display font-semibold text-2xl md:text-3xl tracking-tight">
+              AI Auto Trading Settings
+            </h1>
+            <TradingModeBadge mode={activeMode} />
+            {emergencyActive ? (
+              <Badge variant="outline" className="border-[hsl(var(--danger))]/60 bg-[hsl(var(--danger))]/15 text-[hsl(var(--danger))] font-mono text-[11px]">
+                ● EMERGENCY STOP ACTIVE
               </Badge>
-            ) : (
-              <Badge variant="outline" className="text-muted-foreground">Not configured</Badge>
-            )}
+            ) : null}
           </div>
+          <p className="text-sm text-muted-foreground mt-1">
+            Enterprise configuration center for accounts, encrypted exchange keys, risk protection, AI strategies, and compliance reports.
+          </p>
+        </div>
 
-          <div className="mt-2 flex items-start gap-2 rounded-lg bg-muted/30 border border-border/60 p-3 text-xs text-muted-foreground">
-            <Shield className="h-4 w-4 text-primary shrink-0" />
-            <div>
-              Add your Binance <strong className="text-foreground">testnet</strong> API key + secret to enable simulated live-execution. This is a placeholder for future live trading — orders still route through paper trading until fully enabled.
-            </div>
-          </div>
-
-          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <Label>Testnet API key</Label>
-              <Input
-                data-testid="binance-api-key-input"
-                value={apiKey} onChange={(e) => setApiKey(e.target.value)}
-                placeholder={settings?.api_key_masked || "Paste API key"}
-                className="mt-1 font-mono text-xs"
-              />
-            </div>
-            <div>
-              <Label>Testnet API secret</Label>
-              <Input
-                data-testid="binance-api-secret-input"
-                type="password" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)}
-                placeholder="Paste API secret"
-                className="mt-1 font-mono text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="mt-3 flex items-center justify-between flex-wrap gap-2">
-            <div className="flex items-center gap-2">
-              <Switch checked={enabled} onCheckedChange={setEnabled} data-testid="binance-enabled-switch" />
-              <span className="text-sm text-muted-foreground">Route future orders through Binance testnet (when live)</span>
-            </div>
-            <div className="flex items-center gap-2">
-              {settings?.configured ? (
-                <>
-                  <Button variant="outline" onClick={testConnection} disabled={testing} data-testid="binance-test-btn">
-                    {testing ? <><span className="h-4 w-4 border-2 border-primary border-t-transparent rounded-full animate-spin mr-2" /> Testing…</> : <><PlugZap className="h-4 w-4 mr-2" /> Test connection</>}
-                  </Button>
-                  <Button variant="outline" onClick={clearKeys} data-testid="binance-clear-btn">Remove keys</Button>
-                </>
-              ) : null}
-              <Button onClick={save} data-testid="binance-save-btn">Save keys</Button>
-            </div>
-          </div>
-
-          {testResult ? (
-            <div className="mt-4 rounded-lg border border-border bg-background/40 p-3" data-testid="binance-test-result">
-              <div className="flex items-center gap-2 text-sm">
-                {testResult.status === "ok" ? (
-                  <><CheckCircle2 className="h-4 w-4 text-[hsl(var(--success))]" /><span>Connected & authenticated</span></>
-                ) : (
-                  <><XCircle className="h-4 w-4 text-[hsl(var(--danger))]" /><span>{testResult.status === "geo_restricted" ? "Geo-restricted from this deployment region" : "Connection failed"}</span></>
-                )}
-              </div>
-              {testResult.error ? <div className="mt-2 text-xs text-muted-foreground break-words">{testResult.error}</div> : null}
-              {testResult.account?.balances?.length ? (
-                <div className="mt-2 text-xs text-muted-foreground">
-                  Non-zero balances: {testResult.account.balances.map((b) => `${b.asset}=${b.free}`).join(" · ")}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {error ? <div className="mt-3"><ErrorState message={error} onRetry={load} /></div> : null}
-        </section>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={loadDashboard} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => setActiveTab("emergency")}
+            data-testid="header-emergency-btn"
+          >
+            <OctagonAlert className="h-3.5 w-3.5 mr-1.5" />
+            Emergency Stop
+          </Button>
+        </div>
       </div>
-    </div>
-  );
-}
 
-function Row({ label, value }) {
-  return (
-    <div>
-      <div className="text-xs uppercase tracking-wider text-muted-foreground">{label}</div>
-      <div className="mt-0.5">{value ?? "—"}</div>
+      {emergencyActive ? (
+        <div className="rounded-xl border border-[hsl(var(--danger))]/50 bg-[hsl(var(--danger))]/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 text-[hsl(var(--danger))] font-semibold">
+            <OctagonAlert className="h-4 w-4 shrink-0" />
+            Emergency Kill Switch is currently active — all new automated trading orders are halted.
+          </div>
+          <Button size="sm" variant="outline" onClick={() => setActiveTab("emergency")}>
+            Manage Emergency Lock
+          </Button>
+        </div>
+      ) : null}
+
+      {error ? <ErrorState message={error} onRetry={loadDashboard} /> : null}
+
+      {/* Mobile / Tablet horizontal nav pills */}
+      <div className="lg:hidden flex gap-1.5 overflow-x-auto pb-2">
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                active
+                  ? item.danger
+                    ? "border-[hsl(var(--danger))]/60 bg-[hsl(var(--danger))]/15 text-[hsl(var(--danger))]"
+                    : "border-primary/50 bg-primary/15 text-primary"
+                  : "border-border bg-card text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Desktop 2-column sticky sidebar + content */}
+      <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-5 items-start">
+        <aside className="hidden lg:block sticky top-20 rounded-xl border border-border bg-card p-2 space-y-0.5">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                data-testid={`settings-nav-${item.id}`}
+                className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors text-left ${
+                  active
+                    ? item.danger
+                      ? "bg-[hsl(var(--danger))]/15 text-[hsl(var(--danger))] border border-[hsl(var(--danger))]/35"
+                      : "bg-primary/12 text-primary border border-primary/30"
+                    : item.danger
+                      ? "text-[hsl(var(--danger))]/80 hover:bg-[hsl(var(--danger))]/10 border border-transparent"
+                      : "text-muted-foreground hover:text-foreground hover:bg-muted/40 border border-transparent"
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </aside>
+
+        <div className="min-w-0">
+          {loading && !dash ? (
+            <div className="rounded-xl border border-border bg-card p-12 flex items-center justify-center gap-2.5 text-sm text-muted-foreground">
+              <Spinner className="h-4 w-4 text-primary" /> Loading enterprise settings…
+            </div>
+          ) : (
+            <>
+              {activeTab === "profile" ? <ProfileSection onNavigateSection={setActiveTab} /> : null}
+              {activeTab === "billing" ? <BillingSection /> : null}
+              {activeTab === "exchanges" ? <ExchangeSection exchanges={dash?.exchanges} onRefresh={loadDashboard} /> : null}
+              {activeTab === "trading-mode" ? <TradingModeSection tradingMode={settings.trading_mode} onSaved={loadDashboard} /> : null}
+              {activeTab === "risk" ? <RiskSection risk={settings.risk_management} onSaved={loadDashboard} onOpenEmergency={() => setActiveTab("emergency")} /> : null}
+              {activeTab === "ai-config" ? <AIConfigSection aiConfig={settings.ai_config} aiStatus={dash?.ai_status} strategiesPerf={strategiesPerf} onSaved={loadDashboard} /> : null}
+              {activeTab === "notifications" ? <NotificationsSection notifications={settings.notifications} onSaved={loadDashboard} /> : null}
+              {activeTab === "security" ? <SecuritySection security={settings.security} securitySummary={dash?.security_summary} onSaved={loadDashboard} /> : null}
+              {activeTab === "reports" ? <ReportsSection onStrategiesLoaded={setStrategiesPerf} /> : null}
+              {activeTab === "wallet" ? <WalletSettingsSection /> : null}
+              {activeTab === "advanced" ? <AdvancedSection advanced={settings.advanced} onSaved={loadDashboard} /> : null}
+              {activeTab === "emergency" ? <EmergencySection risk={settings.risk_management} aiStatus={dash?.ai_status} onRefresh={loadDashboard} /> : null}
+            </>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

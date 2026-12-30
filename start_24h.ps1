@@ -3,8 +3,10 @@
 # Keeps backend server running continuously even after crashes
 # ============================================================
 
-$BackendDir = "c:\Users\RAVIKANTH\OneDrive\Desktop\trading agent\trading-ai-bot\backend"
-$FrontendDir = "c:\Users\RAVIKANTH\OneDrive\Desktop\trading agent\trading-ai-bot\frontend"
+$BackendDir = Join-Path $PSScriptRoot "backend"
+$FrontendDir = Join-Path $PSScriptRoot "frontend"
+$VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
+$PythonExe = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
 
 Write-Host "=====================================================" -ForegroundColor Cyan
 Write-Host "  AUTO AI TRADER - 24/7 WATCHDOG STARTED" -ForegroundColor Green
@@ -33,11 +35,11 @@ while ($true) {
     Write-Host "[$ts] Starting Backend (Attempt #$restart_count)..." -ForegroundColor Green
     try {
         Set-Location $BackendDir
-        python -m uvicorn server:app --host 0.0.0.0 --port 8000
+        & $PythonExe -m uvicorn server:app --host 0.0.0.0 --port 8000
     } catch {
         Write-Host "ERROR: $_" -ForegroundColor Red
     }
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    Write-Host "[$ts] Backend stopped — restarting in 5 seconds..." -ForegroundColor Yellow
+    Write-Host "[$ts] Backend stopped - restarting in 5 seconds..." -ForegroundColor Yellow
     Start-Sleep -Seconds 5
 }

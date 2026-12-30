@@ -4,44 +4,54 @@ import { useAuth } from "@/context/AuthContext";
 
 const SubscriptionContext = createContext(null);
 
-const UNLOCKED_ELITE_SUB = {
-  plan_id: "elite",
-  status: "unlimited",
+const DEFAULT_FREE_SUB = {
+  plan_id: "free",
+  status: "free",
   expires_at: null,
   plan: {
-    id: "elite",
-    name: "Elite (Unlimited Unlocked)",
-    description: "All features unlocked without subscription restrictions",
+    id: "free",
+    name: "Free",
+    description: "Get started with core signals",
     limits: {
-      signals_per_day: -1,
-      max_bots: -1,
-      testnet: true,
+      signals_per_day: 5,
+      max_bots: 0,
+      testnet: false,
     },
   },
   usage: {
     signals_today: 0,
+    signals_limit: 5,
     active_bots: 0,
+    max_bots: 0,
+    testnet: false,
   },
 };
 
+const TIER_ORDER = { free: 0, pro: 1, elite: 2 };
+
 export function SubscriptionProvider({ children }) {
   const { user } = useAuth();
-  const [subscription, setSubscription] = useState(UNLOCKED_ELITE_SUB);
-  const [loading, setLoading] = useState(false);
+  const [subscription, setSubscription] = useState(DEFAULT_FREE_SUB);
+  const [loading, setLoading] = useState(true);
 
   const refresh = useCallback(async () => {
+    setLoading(true);
     try {
       const { data } = await api.get("/payments/subscription");
-      setSubscription(data || UNLOCKED_ELITE_SUB);
+      setSubscription(data || DEFAULT_FREE_SUB);
     } catch {
-      setSubscription(UNLOCKED_ELITE_SUB);
+      setSubscription(DEFAULT_FREE_SUB);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    refresh();
+  }, [refresh, user?.id]);
 
   return (
-    <SubscriptionContext.Provider value={{ subscription: subscription || UNLOCKED_ELITE_SUB, loading: false, refresh }}>
+    <SubscriptionContext.Provider value={{ subscription: subscription || DEFAULT_FREE_SUB, loading, refresh }}>
       {children}
     </SubscriptionContext.Provider>
   );
@@ -54,9 +64,9 @@ export function useSubscription() {
 }
 
 export function planTier(planId) {
-  return 999; // Always top tier
+  return TIER_ORDER[planId] ?? 0;
 }
 
 export function hasPlan(subscription, minPlanId) {
-  return true; // 100% unlocked access for everything across the platform
+  return planTier(subscription?.plan_id) >= planTier(minPlanId);
 }

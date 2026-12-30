@@ -1,17 +1,20 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useParams, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, RefreshCw, Sparkles, Star, Bell } from "lucide-react";
+import { ArrowLeft, RefreshCw, Sparkles, Bell, ChartArea, ChartCandlestick, BarChart2, Activity } from "lucide-react";
 import { api } from "@/lib/api";
-import { formatUSD, formatPercent, clsxColor, formatCompact, symbolToPair } from "@/lib/format";
+import { formatUSD, formatQuotePrice, formatPercent, clsxColor, formatCompact, symbolToPair, isNationalSymbol, formatFeedLabel } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue
 } from "@/components/ui/select";
-import { PriceChart } from "@/components/Charts";
-import { ErrorState, LoadingCard } from "@/components/States";
+import { PriceChart, DayRangeBar, CandleDeltaBarChart } from "@/components/Charts";
+import { CoinSelector } from "@/components/CoinSelector";
+import { useLiveMarket } from "@/hooks/useLiveMarket";
+import { useCoinCatalog } from "@/hooks/useCoinCatalog";
+import { ErrorState } from "@/components/States";
 import { SignalCard, SignalCardSkeleton } from "@/components/SignalCard";
 
 const SYMBOL_TO_CG = {
@@ -22,11 +25,19 @@ const SYMBOL_TO_CG = {
 };
 
 const TIMEFRAMES = [
+  { label: "1m", value: "1m" },
   { label: "5m", value: "5m" },
   { label: "15m", value: "15m" },
   { label: "1h", value: "1h" },
   { label: "4h", value: "4h" },
   { label: "1d", value: "1d" },
+];
+
+const CHART_MODES = [
+  { id: "area", label: "Pulse Area", icon: ChartArea },
+  { id: "candles", label: "Pro Candles", icon: ChartCandlestick },
+  { id: "bars", label: "OHLC Bars", icon: BarChart2 },
+  { id: "change_bars", label: "Bar Δ %", icon: Activity },
 ];
 
 export default function CoinPage() {
@@ -36,6 +47,8 @@ export default function CoinPage() {
 
   const [meta, setMeta] = useState(null);
   const [tf, setTf] = useState("1h");
+  const [chartType, setChartType] = useState("candles");
+  const [barMode, setBarMode] = useState("pct");
   const [chartData, setChartData] = useState(null);
   const [chartErr, setChartErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -44,31 +57,62 @@ export default function CoinPage() {
   const [signalRes, setSignalRes] = useState(null);
   const [signalBusy, setSignalBusy] = useState(false);
 
-  const cgId = SYMBOL_TO_CG[upperSym];
+  const liveSymbols = useMemo(() => (upperSym ? [upperSym] : []), [upperSym]);
+  const live = useLiveMarket({ symbols: liveSymbols, intervalMs: 2500, enabled: Boolean(upperSym) });
+  const liveTicker = live.bySymbol?.[upperSym] || live.tickers?.[0] || null;
+  const catalog = useCoinCatalog();
 
-  const loadMeta = async () => {
-    if (!cgId) { setMeta({ name: upperSym, symbol: upperSym }); return; }
+  const matchedCatalog = useMemo(() => {
+    const baseClean = upperSym.replace(/USDT$|INR$/i, "").toLowerCase();
+    return (
+      catalog.coins.find((c) => c.symbol === upperSym) ||
+      catalog.coins.find((c) => String(c.base || "").toLowerCase() === baseClean) ||
+      null
+    );
+  }, [catalog.coins, upperSym]);
+
+  const cgId = SYMBOL_TO_CG[upperSym] || matchedCatalog?.coingecko_id || null;
+
+  const loadMeta = useCallback(async () => {
+    if (!cgId) {
+      setMeta({ name: liveTicker?.name || matchedCatalog?.name || upperSym, symbol: upperSym });
+      return;
+    }
     try {
       const { data } = await api.get(`/market/coin/${cgId}`);
       setMeta(data);
-    } catch { setMeta({ name: upperSym, symbol: upperSym }); }
-  };
+    } catch {
+      setMeta({ name: liveTicker?.name || matchedCatalog?.name || upperSym, symbol: upperSym });
+    }
+  }, [cgId, upperSym, liveTicker?.name, matchedCatalog?.name]);
 
-  const loadChart = async () => {
-    setBusy(true);
-    setChartErr(null);
+  const loadChart = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setBusy(true);
+      setChartErr(null);
+    }
     try {
       const { data } = await api.get("/market/klines", {
-        params: { symbol: upperSym, interval: tf, limit: 300, with_indicators: true },
+        params: { symbol: upperSym, interval: tf, limit: 300, with_indicators: true, live: true },
       });
       setChartData(data);
+      setChartErr(null);
     } catch (e) {
-      setChartErr(e?.response?.data?.detail || "Chart data unavailable");
-    } finally { setBusy(false); }
-  };
+      if (!silent) setChartErr(e?.response?.data?.detail || "Chart data unavailable");
+    } finally {
+      if (!silent) setBusy(false);
+    }
+  }, [upperSym, tf]);
 
-  useEffect(() => { loadMeta(); }, [upperSym]);
-  useEffect(() => { loadChart(); }, [upperSym, tf]);
+  useEffect(() => { loadMeta(); }, [loadMeta]);
+  useEffect(() => {
+    loadChart({ silent: false });
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      loadChart({ silent: true });
+    }, 12000);
+    return () => clearInterval(id);
+  }, [loadChart]);
 
   const generateSignal = async () => {
     if (signalBusy) return;
@@ -83,16 +127,17 @@ export default function CoinPage() {
   };
 
   const addAlert = async () => {
-    const price = chartData?.indicators?.price || meta?.current_price;
+    const price = chartData?.indicators?.price || liveTicker?.price || meta?.current_price;
     if (!price) return toast.error("Price unavailable");
-    const thStr = prompt(`Alert threshold for ${upperSym} (current: $${price})`, price.toFixed(2));
+    const ccy = isNationalSymbol(upperSym) ? "₹" : "$";
+    const thStr = prompt(`Alert threshold for ${upperSym} (current: ${ccy}${price})`, price.toFixed(price >= 1 ? 2 : 6));
     if (!thStr) return;
     const threshold = parseFloat(thStr);
     if (!threshold || isNaN(threshold)) return toast.error("Invalid threshold");
     const condition = threshold > price ? "above" : "below";
     try {
       await api.post("/watch/alerts", { symbol: upperSym, threshold, condition });
-      toast.success(`Alert set: ${upperSym} ${condition} $${threshold}`);
+      toast.success(`Alert set: ${upperSym} ${condition} ${ccy}${threshold}`);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Failed to create alert");
     }
@@ -107,21 +152,45 @@ export default function CoinPage() {
 
   return (
     <div className="px-4 md:px-6 lg:px-8 py-6">
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex items-center gap-3">
           <Button variant="ghost" size="icon" onClick={() => nav(-1)} data-testid="back-button"><ArrowLeft className="h-4 w-4" /></Button>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {meta?.image ? <img src={meta.image} alt="" className="h-7 w-7 rounded-full" /> : null}
-              <h1 className="font-display font-semibold text-2xl md:text-3xl tracking-tight" data-testid="coin-title">{meta?.name || upperSym}</h1>
+              <h1 className="font-display font-semibold text-2xl md:text-3xl tracking-tight" data-testid="coin-title">
+                {meta?.name || liveTicker?.name || upperSym}
+              </h1>
               <Badge variant="outline" className="text-xs uppercase tracking-wider">{symbolToPair(upperSym)}</Badge>
+              <Badge variant="secondary" className="text-[10px] uppercase tracking-wider">
+                {isNationalSymbol(upperSym) ? "India INR" : "Global USDT"}
+              </Badge>
             </div>
-            <div className="mt-1 text-sm text-muted-foreground">{meta?.market_cap_rank ? `Rank #${meta.market_cap_rank}` : "—"} · Source: {chartData?.source || "—"}</div>
+            <div className="mt-1 text-sm text-muted-foreground">{meta?.market_cap_rank ? `Rank #${meta.market_cap_rank}` : "Live Pair"} · Feed: {formatFeedLabel(chartData?.source || live.source)}</div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <CoinSelector
+            value={upperSym}
+            onChange={(nextSym) => nav(`/coin/${nextSym}`)}
+            testId="coin-page-selector"
+            className="w-56"
+          />
+          <Button variant="outline" size="sm" onClick={() => nav(`/spot-trading?symbol=${upperSym}`)} data-testid="quick-spot-trade">
+            Spot Trade
+          </Button>
           <Button variant="outline" size="sm" onClick={addAlert} data-testid="quick-add-alert"><Bell className="h-4 w-4 mr-2" /> Add alert</Button>
-          <Button variant="outline" size="sm" onClick={loadChart} data-testid="refresh-chart"><RefreshCw className="h-4 w-4 mr-2" /> Refresh</Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              loadChart({ silent: false });
+              live.refreshNow();
+            }}
+            data-testid="refresh-chart"
+          >
+            <RefreshCw className="h-4 w-4 mr-2" /> Refresh
+          </Button>
         </div>
       </div>
 
@@ -129,37 +198,100 @@ export default function CoinPage() {
         {/* Chart column */}
         <section className="lg:col-span-8">
           <div className="rounded-xl border border-border bg-card p-4">
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
               <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground">Price</div>
-                <div className="flex items-center gap-3">
-                  <div className="font-mono tabular-nums text-2xl font-semibold" data-testid="coin-current-price">
-                    {formatUSD(ind?.price ?? meta?.current_price)}
+                <div className="flex items-center gap-2 text-xs uppercase tracking-wider text-muted-foreground">
+                  <span>Price</span>
+                  {liveTicker ? (
+                    <span className="inline-flex items-center gap-1 text-[10px] text-[hsl(var(--up))] font-medium">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--up))] animate-pulse" />
+                      LIVE
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-baseline gap-3">
+                  <div
+                    key={`${upperSym}-${liveTicker?.tickSeq || 0}`}
+                    className={`font-mono tabular-nums text-2xl font-semibold rounded px-1 -ml-1 ${
+                      liveTicker?.tickDir === "up"
+                        ? "flash-up"
+                        : liveTicker?.tickDir === "down"
+                          ? "flash-down"
+                          : ""
+                    }`}
+                    data-testid="coin-current-price"
+                  >
+                    {formatQuotePrice(liveTicker?.price ?? ind?.price ?? meta?.current_price, upperSym)}
                   </div>
-                  {ind?.pct_change_24h != null ? (
-                    <div className={`text-sm font-mono ${clsxColor(ind.pct_change_24h)}`}>
-                      {formatPercent(ind.pct_change_24h)} <span className="text-muted-foreground">24h</span>
+                  {(liveTicker?.price_change_percent ?? ind?.pct_change_24h) != null ? (
+                    <div className={`text-sm font-mono ${clsxColor(liveTicker?.price_change_percent ?? ind?.pct_change_24h)}`}>
+                      {liveTicker?.price_change != null ? `${liveTicker.price_change >= 0 ? "+" : ""}${formatQuotePrice(liveTicker.price_change, upperSym)} (` : ""}
+                      {formatPercent(liveTicker?.price_change_percent ?? ind?.pct_change_24h)}
+                      {liveTicker?.price_change != null ? ")" : ""} <span className="text-muted-foreground">24h</span>
                     </div>
                   ) : null}
                 </div>
               </div>
-              <Select value={tf} onValueChange={setTf}>
-                <SelectTrigger className="w-28" data-testid="coin-chart-timeframe-select"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {TIMEFRAMES.map((t) => (
-                    <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/50 p-0.5">
+                  {CHART_MODES.map((m) => {
+                    const Icon = m.icon;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setChartType(m.id)}
+                        data-testid={`coin-chart-mode-${m.id}`}
+                        className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs transition-colors ${
+                          chartType === m.id
+                            ? "bg-primary text-primary-foreground font-medium"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <Select value={tf} onValueChange={setTf}>
+                  <SelectTrigger className="w-24" data-testid="coin-chart-timeframe-select"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {TIMEFRAMES.map((t) => (
+                      <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
+
+            {liveTicker ? (
+              <div className="mb-3 rounded-lg border border-border/70 bg-background/40 p-2.5">
+                <DayRangeBar
+                  low={liveTicker.low_24h}
+                  high={liveTicker.high_24h}
+                  current={liveTicker.price}
+                  open={liveTicker.open_price}
+                  symbol={upperSym}
+                />
+              </div>
+            ) : null}
 
             <div className="mt-2 border-t border-border pt-3" data-testid="chart-container">
               {chartErr ? (
-                <ErrorState message={chartErr} onRetry={loadChart} />
+                <ErrorState message={chartErr} onRetry={() => loadChart({ silent: false })} />
               ) : busy && !chartData ? (
                 <Skeleton className="w-full h-[420px]" />
               ) : chartData?.candles?.length ? (
-                <PriceChart candles={chartData.candles} overlays={overlays} height={420} />
+                <PriceChart
+                  candles={chartData.candles}
+                  overlays={overlays}
+                  height={420}
+                  chartType={chartType}
+                  baselinePrice={liveTicker?.open_price}
+                  livePrice={liveTicker?.price}
+                  fitTrigger={`${upperSym}:${tf}`}
+                />
               ) : (
                 <div className="h-[420px] flex items-center justify-center text-sm text-muted-foreground">No chart data.</div>
               )}
@@ -169,12 +301,47 @@ export default function CoinPage() {
             {ind ? (
               <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3" data-testid="indicators-strip">
                 <Stat label="RSI 14" value={ind.rsi_14?.toFixed?.(2)} tone={ind.rsi_14 > 70 ? "warn" : ind.rsi_14 < 30 ? "warn" : "neutral"} />
-                <Stat label="SMA 20" value={formatUSD(ind.sma_20)} tone="neutral" />
-                <Stat label="SMA 50" value={formatUSD(ind.sma_50)} tone="neutral" />
+                <Stat label="SMA 20" value={formatQuotePrice(ind.sma_20, upperSym)} tone="neutral" />
+                <Stat label="SMA 50" value={formatQuotePrice(ind.sma_50, upperSym)} tone="neutral" />
                 <Stat label="MACD" value={ind.macd?.toFixed?.(4)} tone={ind.macd >= 0 ? "up" : "down"} />
               </div>
             ) : null}
           </div>
+
+          {chartData?.candles?.length ? (
+            <div className="rounded-xl border border-border bg-card p-4 mt-4" data-testid="coin-bar-analysis">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <div>
+                  <div className="font-display font-semibold text-base">Bar Graph Price-Change Analysis ({tf})</div>
+                  <div className="text-xs text-muted-foreground">Recent 24 bars momentum & volume comparison</div>
+                </div>
+                <div className="flex items-center rounded-lg border border-border bg-background/60 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setBarMode("pct")}
+                    className={`px-2.5 py-1 rounded ${barMode === "pct" ? "bg-muted text-foreground font-medium" : "text-muted-foreground"}`}
+                  >
+                    Change %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBarMode("volume")}
+                    className={`px-2.5 py-1 rounded ${barMode === "volume" ? "bg-muted text-foreground font-medium" : "text-muted-foreground"}`}
+                  >
+                    Volume
+                  </button>
+                </div>
+              </div>
+              <CandleDeltaBarChart
+                candles={chartData.candles}
+                livePrice={liveTicker?.price}
+                mode={barMode}
+                height={200}
+                count={24}
+                symbol={upperSym}
+              />
+            </div>
+          ) : null}
 
           {meta?.description ? (
             <div className="rounded-xl border border-border bg-card p-4 mt-4">
@@ -222,9 +389,9 @@ export default function CoinPage() {
             </div>
           </div>
 
-          {meta ? (
+          {meta && (meta.market_cap || meta.total_volume) ? (
             <div className="rounded-xl border border-border bg-card p-4 mt-4">
-              <div className="font-display font-semibold mb-2">Key stats</div>
+              <div className="font-display font-semibold mb-2">Key stats (Global USD)</div>
               <div className="space-y-2 text-sm">
                 <Row label="Market cap" value={formatCompact(meta.market_cap)} />
                 <Row label="24h volume" value={formatCompact(meta.total_volume)} />

@@ -9,6 +9,35 @@ export const api = axios.create({
   timeout: 60000,
 });
 
+// In-flight GET coalescing: deduplicates concurrent identical GETs without caching stale responses.
+const _inflightGets = new Map();
+const _rawGet = api.get.bind(api);
+
+function _stableKey(url, config) {
+  const token = (() => {
+    try { return localStorage.getItem("sf_token") || ""; } catch { return ""; }
+  })();
+  const params = config?.params ? JSON.stringify(Object.keys(config.params).sort().reduce((acc, k) => {
+    acc[k] = config.params[k];
+    return acc;
+  }, {})) : "";
+  return `${url}|${params}|${token.slice(-12)}`;
+}
+
+api.get = (url, config = {}) => {
+  if (config?.skipCoalesce || config?.signal || config?.responseType) {
+    return _rawGet(url, config);
+  }
+  const key = _stableKey(url, config);
+  const existing = _inflightGets.get(key);
+  if (existing) return existing;
+  const p = _rawGet(url, config).finally(() => {
+    _inflightGets.delete(key);
+  });
+  _inflightGets.set(key, p);
+  return p;
+};
+
 // Attach JWT token when present
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem("sf_token");

@@ -2,10 +2,14 @@ import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { motion } from "framer-motion";
-import { Check, Sparkles, ShieldCheck, Zap, Crown, ArrowRight, X } from "lucide-react";
-import { api } from "@/lib/api";
+import {
+  Check, Sparkles, ShieldCheck, Zap, Crown, ArrowRight, CreditCard, AlertCircle
+} from "lucide-react";
+import { api, getErrorMessage } from "@/lib/api";
+import { openRazorpayCheckout, openCashfreeCheckout } from "@/lib/paymentSdk";
 import { useAuth } from "@/context/AuthContext";
 import { useSubscription } from "@/context/SubscriptionContext";
+import { BackButton } from "@/components/BackButton";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
@@ -15,8 +19,16 @@ const planIconMap = {
   elite: Crown,
 };
 
+const GATEWAYS = [
+  { id: "razorpay", label: "Razorpay (INR)", subtitle: "UPI · GPay · PhonePe · Cards" },
+  { id: "cashfree", label: "Cashfree (INR)", subtitle: "UPI · Cards · NetBanking" },
+  { id: "stripe", label: "Stripe (USD)", subtitle: "Global Cards · Apple Pay" },
+];
+
 export default function PricingPage() {
   const [plans, setPlans] = useState(null);
+  const [gwStatus, setGwStatus] = useState(null);
+  const [gateway, setGateway] = useState("razorpay");
   const [busyPlan, setBusyPlan] = useState(null);
   const { user } = useAuth();
   const { subscription, refresh } = useSubscription();
@@ -25,11 +37,25 @@ export default function PricingPage() {
   useEffect(() => {
     (async () => {
       try {
-        const { data } = await api.get("/payments/plans");
-        setPlans(data.plans || []);
-      } catch { setPlans([]); }
+        const [plansRes, cfgRes] = await Promise.all([
+          api.get("/payments/plans"),
+          api.get("/payment/config").catch(() => ({ data: null })),
+        ]);
+        setPlans(plansRes.data?.plans || []);
+        const gws = cfgRes?.data?.gateways || null;
+        setGwStatus(gws);
+        if (gws) {
+          const preferred = ["razorpay", "cashfree", "stripe"].find((id) => gws[id]?.configured);
+          if (preferred) setGateway(preferred);
+        }
+      } catch {
+        setPlans([]);
+      }
     })();
   }, []);
+
+  const selectedGwInfo = gwStatus?.[gateway];
+  const isInrGateway = gateway === "razorpay" || gateway === "cashfree";
 
   const startCheckout = async (planId) => {
     if (!user) return nav("/signup", { state: { from: { pathname: "/pricing" } } });
@@ -38,15 +64,77 @@ export default function PricingPage() {
       const { data } = await api.post("/payments/checkout", {
         plan_id: planId,
         origin_url: window.location.origin,
+        gateway,
       });
-      if (data.checkout_url) {
-        window.location.href = data.checkout_url;
-      } else {
-        toast.error("Failed to start checkout");
+
+      if (gateway === "stripe") {
+        if (data.checkout_url) {
+          window.location.href = data.checkout_url;
+          return;
+        }
+        toast.error("Failed to create Stripe Checkout session");
+        return;
+      }
+
+      if (gateway === "razorpay") {
+        await openRazorpayCheckout(data, {
+          name: user?.name || "Trader",
+          email: user?.email || "",
+          description: `SignalForge ${planId.toUpperCase()} Monthly Subscription`,
+          onVerify: async (rzpPayload) => {
+            try {
+              const verifyRes = await api.post("/payments/razorpay/verify", rzpPayload);
+              if (verifyRes.data?.status === "ok" || verifyRes.data?.status === "success") {
+                toast.success(`Upgraded to ${planId.toUpperCase()}!`);
+                await refresh();
+                nav(`/billing/success?session_id=${encodeURIComponent(data.order_id)}`);
+              } else {
+                toast.error("Payment verification failed");
+              }
+            } catch (err) {
+              toast.error(getErrorMessage(err, "Payment verification failed"));
+            } finally {
+              setBusyPlan(null);
+            }
+          },
+          onDismiss: () => setBusyPlan(null),
+          onError: (msg) => {
+            toast.error(msg);
+            setBusyPlan(null);
+          },
+        });
+        return;
+      }
+
+      if (gateway === "cashfree") {
+        await openCashfreeCheckout(data, {
+          onComplete: async (orderId) => {
+            try {
+              const verifyRes = await api.post("/payments/cashfree/verify", { order_id: orderId });
+              if (verifyRes.data?.payment_status === "paid" || verifyRes.data?.status === "success") {
+                toast.success(`Upgraded to ${planId.toUpperCase()}!`);
+                await refresh();
+                nav(`/billing/success?cf_order_id=${encodeURIComponent(orderId)}`);
+              } else {
+                nav(`/billing/success?cf_order_id=${encodeURIComponent(orderId)}`);
+              }
+            } catch (err) {
+              toast.error(getErrorMessage(err, "Cashfree verification failed"));
+            } finally {
+              setBusyPlan(null);
+            }
+          },
+          onError: (msg) => {
+            toast.error(msg);
+            setBusyPlan(null);
+          },
+        });
+        return;
       }
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Checkout failed");
-    } finally { setBusyPlan(null); }
+      toast.error(getErrorMessage(e, "Checkout failed"));
+      setBusyPlan(null);
+    }
   };
 
   return (
@@ -57,27 +145,87 @@ export default function PricingPage() {
         {/* Header */}
         <header className="relative border-b border-border/60">
           <div className="max-w-7xl mx-auto px-6 h-14 flex items-center justify-between">
-            <Link to="/dashboard" className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
-              <X className="h-4 w-4" /> Back
-            </Link>
-            <div className="text-xs text-muted-foreground">Emergent-managed Stripe sandbox — use test card 4242 4242 4242 4242</div>
+            <BackButton fallbackTo={user ? "/dashboard" : "/"} testId="pricing-back-btn" />
+            <div className="text-xs text-muted-foreground flex items-center gap-1.5">
+              <CreditCard className="h-3.5 w-3.5 text-primary" />
+              Secured Checkout · Razorpay · Cashfree · Stripe
+            </div>
           </div>
         </header>
 
-        <div className="relative max-w-6xl mx-auto px-6 pt-14 pb-8 text-center">
+        <div className="relative max-w-6xl mx-auto px-6 pt-12 pb-8 text-center">
           <Badge className="mb-4 bg-primary/10 text-primary border-primary/30" variant="outline">
             <Sparkles className="h-3 w-3 mr-1" /> Choose your plan
           </Badge>
-          <h1 className="font-display font-semibold text-3xl md:text-5xl leading-tight tracking-tight">Trade smarter with an AI analyst.</h1>
+          <h1 className="font-display font-semibold text-3xl md:text-5xl leading-tight tracking-tight">
+            Trade smarter with an AI analyst.
+          </h1>
           <p className="mt-3 text-muted-foreground max-w-xl mx-auto">
-            Every plan includes real-time market data, both Claude &amp; Gemini models, and the paper trading portfolio. Upgrade to unlock daily signal capacity, more bots, and testnet execution.
+            Upgrade via Razorpay (UPI/Cards/NetBanking), Cashfree, or Stripe for expanded daily AI signals, automated trading bots, and priority execution.
           </p>
           {subscription ? (
             <div className="mt-4 text-xs text-muted-foreground">
-              Currently on <span className="text-foreground font-medium">{subscription.plan.name}</span>
+              Currently on <span className="text-foreground font-medium">{subscription.plan?.name || "Free"}</span>
               {subscription.expires_at ? ` · renews ${new Date(subscription.expires_at).toLocaleDateString()}` : ""}
             </div>
           ) : null}
+
+          {/* Payment Gateway Selector */}
+          <div className="mt-8 max-w-2xl mx-auto">
+            <div className="text-xs uppercase tracking-wider text-muted-foreground mb-2.5">
+              Select Payment Gateway
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" data-testid="pricing-gateway-selector">
+              {GATEWAYS.map((g) => {
+                const info = gwStatus?.[g.id];
+                const configured = Boolean(info?.configured);
+                const active = gateway === g.id;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setGateway(g.id)}
+                    data-testid={`gateway-select-${g.id}`}
+                    className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                      active
+                        ? "border-primary bg-primary/10"
+                        : "border-border bg-card hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-display font-semibold text-sm">{g.label}</span>
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] ${
+                          configured
+                            ? "text-[hsl(var(--up))] border-[hsl(var(--up))]/40"
+                            : "text-[hsl(var(--warning))] border-[hsl(var(--warning))]/40"
+                        }`}
+                      >
+                        {configured ? (info?.mode || "Ready") : "Setup Needed"}
+                      </Badge>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground mt-0.5">{g.subtitle}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {gwStatus && !selectedGwInfo?.configured ? (
+              <div className="mt-3 rounded-lg border border-[hsl(var(--warning))]/40 bg-[hsl(var(--warning))]/10 px-4 py-2.5 text-xs text-left flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 text-[hsl(var(--warning))] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-medium text-foreground">
+                    {GATEWAYS.find((g) => g.id === gateway)?.label} credentials not configured yet.
+                  </span>{" "}
+                  <span className="text-muted-foreground">
+                    Set {(selectedGwInfo?.required_env || []).join(", ")} in{" "}
+                    <code className="text-foreground">backend/.env</code> to process live or sandbox checkout.
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 
@@ -124,11 +272,24 @@ export default function PricingPage() {
                       <div className="text-xs text-muted-foreground">{p.description}</div>
                     </div>
                   </div>
-                  <div className="mt-5 flex items-baseline gap-1">
-                    <span className="font-display text-4xl font-semibold">
-                      ${Number(p.price_monthly).toFixed(0)}
-                    </span>
-                    <span className="text-sm text-muted-foreground">/ month</span>
+                  <div className="mt-5 flex items-baseline gap-2">
+                    {isInrGateway && p.price_monthly > 0 && p.price_inr ? (
+                      <>
+                        <span className="font-display text-4xl font-semibold">
+                          ₹{Number(p.price_inr).toLocaleString("en-IN")}
+                        </span>
+                        <span className="text-sm text-muted-foreground">
+                          / month (${Number(p.price_monthly).toFixed(0)})
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-display text-4xl font-semibold">
+                          ${Number(p.price_monthly).toFixed(0)}
+                        </span>
+                        <span className="text-sm text-muted-foreground">/ month</span>
+                      </>
+                    )}
                   </div>
                   <ul className="mt-5 space-y-2 flex-1">
                     {p.features.map((f) => (
@@ -164,11 +325,20 @@ export default function PricingPage() {
           </div>
         )}
 
-        {/* FAQ / small print */}
+        {/* Billing info */}
         <div className="mt-12 grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
-          <FaqCard title="Is this real money?" body="No — we use Emergent's managed Stripe sandbox. Charges are simulated with test cards. Great for trying the flow risk-free." />
-          <FaqCard title="Can I cancel anytime?" body="Yes. Your plan remains active until the end of the current 30-day cycle, then you're moved back to Free automatically." />
-          <FaqCard title="Which test card should I use?" body="Use 4242 4242 4242 4242 with any future expiry and any 3-digit CVC. No email or real details required." />
+          <FaqCard
+            title="Verified Gateway Billing"
+            body="All subscription upgrades are verified server-side via HMAC-SHA256 signatures and gateway payment lookup before your plan is activated."
+          />
+          <FaqCard
+            title="Supported Payment Methods"
+            body="Pay in INR using UPI (GPay, PhonePe, Paytm), Cards, or NetBanking via Razorpay/Cashfree, or pay globally in USD via Stripe Checkout."
+          />
+          <FaqCard
+            title="Billing Cycle"
+            body="Each upgrade activates your plan for 30 days. You can also fund your trading wallet directly from the Wallet page via the same gateways."
+          />
         </div>
       </section>
     </div>

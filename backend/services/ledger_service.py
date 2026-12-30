@@ -115,11 +115,13 @@ async def post_deposit(db, user_id: str, asset: str, amount: float,
         print(f"[ledger_service] Ledger tx insert failed: {e}")
 
     new_avail = await _apply_balance_change(db, wid, asset, "available", amount)
+    # Balanced double-entry legs: DEBIT gateway clearing, CREDIT user wallet
+    await _post_entry(db, ltx["id"], "SYSTEM_CLEARING", "CLEARING_GATEWAY", asset, "DEBIT", amount, 0.0, "GATEWAY_CLEARING")
     await _post_entry(db, ltx["id"], wid, acct["id"], asset, "CREDIT", amount, new_avail, "DEPOSIT")
 
     try:
         await db.ledger_transactions.update_one(
-            {"id": ltx["id"]}, {"$set": {"status": "POSTED"}})
+            {"id": ltx["id"]}, {"$set": {"status": "POSTED", "balanced": True}})
     except Exception:
         pass
 
@@ -157,10 +159,14 @@ async def post_withdrawal(db, user_id: str, asset: str, amount: float, fee: floa
     else:
         new_avail = await _apply_balance_change(db, wid, asset, "available", -total_debit)
 
+    # Balanced double-entry legs: DEBIT user, CREDIT payout clearing (+ CREDIT fee revenue if fee > 0)
     await _post_entry(db, ltx["id"], wid, acct["id"], asset, "DEBIT", total_debit, new_avail, "WITHDRAWAL")
+    await _post_entry(db, ltx["id"], "SYSTEM_CLEARING", "CLEARING_PAYOUT", asset, "CREDIT", amount, 0.0, "PAYOUT_CLEARING")
+    if fee > 0:
+        await _post_entry(db, ltx["id"], "SYSTEM_REVENUE", "FEE_WITHDRAWAL", asset, "CREDIT", fee, 0.0, "WITHDRAWAL_FEE")
 
     try:
-        await db.ledger_transactions.update_one({"id": ltx["id"]}, {"$set": {"status": "POSTED"}})
+        await db.ledger_transactions.update_one({"id": ltx["id"]}, {"$set": {"status": "POSTED", "balanced": True}})
     except Exception:
         pass
     await _audit(db, user_id, "WITHDRAWAL_DEBITED", "withdrawal", withdrawal_id,
@@ -267,13 +273,227 @@ async def post_sell_settlement(db, user_id: str, symbol: str,
     return ltx
 
 
+async def post_reversal(
+    db,
+    user_id: str,
+    asset: str,
+    amount: float,
+    original_ref: str,
+    reason: str = "Ledger reversal",
+) -> Dict[str, Any]:
+    """Post an immutable REVERSAL entry (never modifies/deletes historical entries)."""
+    existing = await db.ledger_transactions.find_one(
+        {"user_id": user_id, "type": "REVERSAL", "reference_id": f"rev:{original_ref}"}, {"_id": 0}
+    )
+    if existing:
+        return existing
+    wallet = await _get_or_create_wallet(db, user_id)
+    wid = wallet["id"]
+    acct = await _get_or_create_account(db, wid, user_id, asset)
+    await _ensure_balance_row(db, wid, acct["id"], user_id, asset)
+    amt = round(float(amount), 8)
+    ltx = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "type": "REVERSAL",
+        "reference_type": "REVERSAL",
+        "reference_id": f"rev:{original_ref}",
+        "status": "POSTED",
+        "balanced": True,
+        "metadata": {"original_ref": original_ref, "reason": reason, "asset": asset, "amount": amt},
+        "created_at": _now(),
+    }
+    await db.ledger_transactions.insert_one(ltx)
+    new_avail = await _apply_balance_change(db, wid, asset, "available", amt)
+    await _post_entry(db, ltx["id"], "SYSTEM_CLEARING", "CLEARING_REVERSAL", asset, "DEBIT", amt, 0.0, "REVERSAL_OFFSET")
+    await _post_entry(db, ltx["id"], wid, acct["id"], asset, "CREDIT", amt, new_avail, "REVERSAL_CREDIT")
+    await _audit(db, user_id, "LEDGER_REVERSAL", "ledger", ltx["id"], {"asset": asset, "amount": amt, "original_ref": original_ref, "reason": reason})
+    return ltx
+
+
+async def post_ai_allocation(
+    db,
+    user_id: str,
+    asset: str,
+    amount: float,
+    auth_id: str,
+    mode: str = "LIVE",
+) -> Dict[str, Any]:
+    """Balanced internal transfer into separate AI Allocation Ledger (keeps wallet total unchanged)."""
+    wallet = await _get_or_create_wallet(db, user_id)
+    wid = wallet["id"]
+    amt = round(float(amount), 8)
+    ltx = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "type": "AI_ALLOCATION",
+        "reference_type": "ALLOCATION_AUTH",
+        "reference_id": auth_id,
+        "status": "POSTED",
+        "balanced": True,
+        "metadata": {"asset": asset, "amount": amt, "mode": mode, "authorized_by": "USER_EXPLICIT"},
+        "created_at": _now(),
+    }
+    await db.ledger_transactions.insert_one(ltx)
+    await _post_entry(db, ltx["id"], f"WALLET_AVAIL:{wid}", "USER_AVAILABLE", asset, "DEBIT", amt, 0.0, "AI_CAPITAL_LOCK")
+    await _post_entry(db, ltx["id"], f"AI_ALLOCATION:{wid}", "AI_VAULT_ALLOCATED", asset, "CREDIT", amt, 0.0, "AI_CAPITAL_LOCK")
+    await _audit(db, user_id, "AI_CAPITAL_ALLOCATED", "allocation", auth_id, {"asset": asset, "amount": amt, "mode": mode})
+    return ltx
+
+
+async def post_ai_release(
+    db,
+    user_id: str,
+    asset: str,
+    amount: float,
+    ref_id: str,
+    mode: str = "LIVE",
+) -> Dict[str, Any]:
+    """Balanced internal transfer returning uninvested AI capital back to available wallet."""
+    wallet = await _get_or_create_wallet(db, user_id)
+    wid = wallet["id"]
+    amt = round(float(amount), 8)
+    ltx = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "type": "AI_RELEASE",
+        "reference_type": "ALLOCATION_RELEASE",
+        "reference_id": ref_id,
+        "status": "POSTED",
+        "balanced": True,
+        "metadata": {"asset": asset, "amount": amt, "mode": mode, "authorized_by": "USER_EXPLICIT"},
+        "created_at": _now(),
+    }
+    await db.ledger_transactions.insert_one(ltx)
+    await _post_entry(db, ltx["id"], f"AI_ALLOCATION:{wid}", "AI_VAULT_ALLOCATED", asset, "DEBIT", amt, 0.0, "AI_CAPITAL_RELEASE")
+    await _post_entry(db, ltx["id"], f"WALLET_AVAIL:{wid}", "USER_AVAILABLE", asset, "CREDIT", amt, 0.0, "AI_CAPITAL_RELEASE")
+    await _audit(db, user_id, "AI_CAPITAL_RELEASED", "allocation", ref_id, {"asset": asset, "amount": amt, "mode": mode})
+    return ltx
+
+
+async def post_ai_profit_return(
+    db,
+    user_id: str,
+    asset: str,
+    amount: float,
+    ref_id: str,
+    mode: str = "LIVE",
+) -> Dict[str, Any]:
+    """Credit eligible realized LIVE profits back to available wallet via balanced double-entry."""
+    wallet = await _get_or_create_wallet(db, user_id)
+    wid = wallet["id"]
+    acct = await _get_or_create_account(db, wid, user_id, asset)
+    await _ensure_balance_row(db, wid, acct["id"], user_id, asset)
+    amt = round(float(amount), 8)
+    ltx = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "type": "AI_PROFIT_RETURN",
+        "reference_type": "PROFIT_RETURN",
+        "reference_id": ref_id,
+        "status": "POSTED",
+        "balanced": True,
+        "metadata": {"asset": asset, "amount": amt, "mode": mode},
+        "created_at": _now(),
+    }
+    await db.ledger_transactions.insert_one(ltx)
+    new_avail = await _apply_balance_change(db, wid, asset, "available", amt)
+    await _post_entry(db, ltx["id"], "SYSTEM_CLEARING", "CLEARING_TRADING_PNL", asset, "DEBIT", amt, 0.0, "TRADING_PROFIT_OUT")
+    await _post_entry(db, ltx["id"], wid, acct["id"], asset, "CREDIT", amt, new_avail, "TRADING_PROFIT_CREDIT")
+    await _audit(db, user_id, "AI_PROFIT_RETURNED", "profit_return", ref_id, {"asset": asset, "amount": amt, "mode": mode})
+    return ltx
+
+
+async def reconcile_user_ledger(db, user_id: str) -> Dict[str, Any]:
+    """Verify user wallet_balances match immutable sum(CREDIT) - sum(DEBIT) in ledger_entries."""
+    wallet = await _get_or_create_wallet(db, user_id)
+    wid = wallet["id"]
+    balances = await db.wallet_balances.find({"wallet_id": wid}, {"_id": 0}).to_list(100)
+    entries = await db.ledger_entries.find({"wallet_id": wid}, {"_id": 0}).to_list(5000)
+
+    ledger_net: Dict[str, float] = {}
+    for e in entries:
+        asset = str(e.get("asset") or "").upper()
+        amt = float(e.get("amount") or 0.0)
+        d = str(e.get("direction") or "").upper()
+        ledger_net[asset] = ledger_net.get(asset, 0.0) + (amt if d == "CREDIT" else -amt)
+
+    discrepancies = []
+    checked = []
+    for b in balances:
+        asset = str(b.get("asset") or "").upper()
+        cached_total = round(float(b.get("available", 0.0)) + float(b.get("locked", 0.0)), 8)
+        if asset in ledger_net:
+            l_val = round(ledger_net[asset], 8)
+            diff = round(cached_total - l_val, 8)
+            checked.append({"asset": asset, "wallet_total": cached_total, "ledger_net": l_val, "diff": diff})
+            if abs(diff) > 0.01:
+                discrepancies.append({"asset": asset, "wallet_total": cached_total, "ledger_net": l_val, "diff": diff})
+    return {
+        "balanced": len(discrepancies) == 0,
+        "wallet_id": wid,
+        "entries_checked": len(entries),
+        "assets": checked,
+        "discrepancies": discrepancies,
+        "checked_at": _now(),
+    }
+
+
 async def get_ledger_history(db, user_id: str, limit: int = 50) -> List[Dict]:
-    """Get recent ledger transactions for a user."""
+    """Get recent ledger transactions enriched with exact amount/asset/fee from metadata or ledger_entries."""
     try:
         txns = await db.ledger_transactions.find(
             {"user_id": user_id}, {"_id": 0}
         ).sort("created_at", -1).limit(limit).to_list(limit)
-        return txns
+        if not txns:
+            return []
+
+        # Pull wallet entries once so transactions without metadata.amount still display exact posted amounts
+        entries_by_tx: Dict[str, List[Dict[str, Any]]] = {}
+        try:
+            wallet = await db.wallets.find_one({"user_id": user_id, "wallet_type": "SPOT"}, {"_id": 0})
+            if wallet and wallet.get("id"):
+                entries = await db.ledger_entries.find(
+                    {"wallet_id": wallet["id"]}, {"_id": 0}
+                ).limit(2000).to_list(2000)
+                for e in entries:
+                    ltx_id = e.get("ledger_transaction_id")
+                    if ltx_id:
+                        entries_by_tx.setdefault(ltx_id, []).append(e)
+        except Exception:
+            pass
+
+        enriched: List[Dict[str, Any]] = []
+        for t in txns:
+            meta = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
+            tx_entries = entries_by_tx.get(t.get("id", ""), [])
+            amt = meta.get("amount")
+            asset = meta.get("asset") or t.get("asset")
+            fee = float(meta.get("fee") or 0.0)
+            if amt is None:
+                amt = meta.get("quote_amount")
+            if amt is None and tx_entries:
+                # Prefer quote/USDT entry or first non-zero user leg
+                chosen = next((e for e in tx_entries if str(e.get("asset") or "").upper() in ("USDT", "INR")), tx_entries[0])
+                amt = chosen.get("amount")
+                if not asset:
+                    asset = chosen.get("asset")
+            if not asset:
+                if tx_entries:
+                    asset = tx_entries[0].get("asset")
+                elif meta.get("symbol"):
+                    sym = str(meta["symbol"]).upper()
+                    asset = "INR" if sym.endswith("INR") else "USDT"
+                else:
+                    asset = "USDT"
+            enriched.append({
+                **t,
+                "amount": round(float(amt or 0.0), 8),
+                "asset": str(asset).upper(),
+                "fee": round(fee, 8),
+                "entry_count": len(tx_entries),
+            })
+        return enriched
     except Exception:
         return []
 

@@ -34,12 +34,26 @@ export function AuthProvider({ children }) {
     return data.user;
   }, []);
 
-  const signUp = useCallback(async (email, password, name) => {
-    const { data } = await api.post("/auth/signup", { email, password, name });
+  const signUp = useCallback(async (email, password, name, consents = {}) => {
+    const { data } = await api.post("/auth/signup", {
+      email,
+      password,
+      name,
+      accept_terms: Boolean(consents.accept_terms),
+      accept_privacy: Boolean(consents.accept_privacy),
+      accept_security: Boolean(consents.accept_security),
+      acknowledge_risk: Boolean(consents.acknowledge_risk),
+    });
     localStorage.setItem("sf_token", data.token);
     if (data.user?.id) localStorage.setItem("user_id", data.user.id);
     setUser(data.user);
     return data.user;
+  }, []);
+
+  const acceptPolicies = useCallback(async (consents) => {
+    const { data } = await api.post("/auth/accept-policies", consents);
+    if (data?.user) setUser(data.user);
+    return data?.user;
   }, []);
 
   const signInWithGoogleSession = useCallback(async (sessionId) => {
@@ -82,7 +96,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, signIn, signUp, signInDemo, signInWithGoogleSession, signInWithGoogleToken, signInWithFirebase, signOut, refresh: fetchMe, firebaseEnabled: FIREBASE_ENABLED }}>
+    <AuthContext.Provider value={{ user, loading, signIn, signUp, acceptPolicies, signInDemo, signInWithGoogleSession, signInWithGoogleToken, signInWithFirebase, signOut, refresh: fetchMe, firebaseEnabled: FIREBASE_ENABLED }}>
       {children}
     </AuthContext.Provider>
   );

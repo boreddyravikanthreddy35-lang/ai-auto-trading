@@ -71,6 +71,30 @@ async def health():
     return {"status": "ok"}
 
 
+@api_router.get("/platform/status")
+async def public_platform_status():
+    """Non-secret platform flags & owner announcement banner for all clients."""
+    defaults = {
+        "maintenance_mode": False,
+        "registrations_enabled": True,
+        "ai_signals_enabled": True,
+        "paper_trading_enabled": True,
+        "live_trading_enabled": True,
+        "spot_trading_enabled": True,
+        "default_ai_model": "gemini_flash",
+        "global_max_open_positions": 15,
+        "banner_enabled": False,
+        "banner_message": "",
+        "banner_severity": "info",
+        "updated_at": None,
+    }
+    try:
+        doc = await db.platform_config.find_one({"id": "global"}, {"_id": 0}) or {}
+    except Exception:
+        doc = {}
+    return {k: doc.get(k, v) for k, v in defaults.items()}
+
+
 # Import routers after `db` is defined (they reference `server.db` lazily)
 from api.market import router as market_router  # noqa: E402
 from api.ai import router as ai_router  # noqa: E402
@@ -93,6 +117,12 @@ from api.reconciliation_api import router as reconciliation_router  # noqa: E402
 from api.custody_api import router as custody_router  # noqa: E402
 from api.withdrawal_api import router as withdrawal_router  # noqa: E402
 from api.razorpay_api import router as payment_gateway_router  # noqa: E402
+from api.support_api import router as support_router  # noqa: E402
+from api.admin_api import router as admin_router  # noqa: E402
+from api.enterprise_api import router as enterprise_router  # noqa: E402
+from api.trading_account_api import router as trading_account_router  # noqa: E402
+from api.spot import router as spot_router  # noqa: E402
+from api.trading_dashboard import router as trading_dashboard_router  # noqa: E402
 
 api_router.include_router(market_router)
 api_router.include_router(ai_router)
@@ -115,6 +145,12 @@ api_router.include_router(reconciliation_router)
 api_router.include_router(custody_router)
 api_router.include_router(withdrawal_router)
 api_router.include_router(payment_gateway_router)
+api_router.include_router(support_router)
+api_router.include_router(admin_router)
+api_router.include_router(enterprise_router)
+api_router.include_router(trading_account_router)
+api_router.include_router(spot_router)
+api_router.include_router(trading_dashboard_router)
 api_router.include_router(stripe_webhook_router)  # /webhook/stripe → /api/webhook/stripe
 
 app.include_router(api_router)
@@ -137,12 +173,36 @@ logger = logging.getLogger(__name__)
 # ── Background scheduler (auto-trading bots + alert checks) ────────────────
 from services import scheduler as sched  # noqa: E402
 
+WORKER_MODE = os.environ.get("WORKER_MODE", "combined").strip().lower() or "combined"
+
+
+@api_router.get("/health/worker")
+async def worker_health():
+    from services.ai_trading_engine import get_worker_status
+    return await get_worker_status(db)
+
 
 @app.on_event("startup")
 async def start_scheduler():
+    if os.environ.get("SIGNALFORGE_CLOUD_HOSTED", "false").lower() == "true":
+        jwt_s = os.environ.get("JWT_SECRET", "")
+        if not jwt_s or jwt_s == "crypto-ai-signal-forge-super-secret-key-change-me":
+            logger.critical(
+                "SECURITY WARNING: SIGNALFORGE_CLOUD_HOSTED=true is running with the default/empty JWT_SECRET. Set a strong unique JWT_SECRET and ENCRYPTION_KEY in environment variables."
+            )
     try:
-        await sched.start(db)
-        logger.info("Background scheduler started")
+        from services import plans as _plans
+        cfg = await db.platform_config.find_one({"id": "global"}, {"_id": 0}) or {}
+        if isinstance(cfg.get("plan_overrides"), dict):
+            _plans.set_runtime_overrides(cfg["plan_overrides"])
+    except Exception as e:
+        logger.warning("Failed to hydrate plan_overrides on startup: %s", e)
+    if WORKER_MODE == "api":
+        logger.info("WORKER_MODE=api -> Skipping in-process scheduler (handled by standalone worker.py)")
+        return
+    try:
+        await sched.start(db, worker_mode=WORKER_MODE)
+        logger.info("Background scheduler started (WORKER_MODE=%s)", WORKER_MODE)
     except Exception as e:
         logger.exception("Scheduler start failed: %s", e)
 

@@ -1,25 +1,12 @@
-"""Automatic AI Trader API - Production Pipeline Edition."""
+"""AI-Powered Automated Cryptocurrency Trading System API (`/api/auto-trader/*`)."""
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from services.auto_ai_trader import (
-    get_auto_trader_trades,
-    get_live_positions_with_pnl,
-    get_user_capital,
-    set_user_capital,
-    get_user_budget_summary,
-    set_user_budget,
-    get_user_coins,
-    set_user_coins,
-    scan_coins,
-    run_ai_cycle,
-    set_ai_enabled,
-    get_ai_enabled,
-    reset_all_user_trading_data,
-    DEFAULT_CAPITAL,
-    DEFAULT_COINS,
-)
+from services.auth import current_user, optional_user
+from services import ai_trading_engine as engine
+from services.notifications import emit_notification
+from services.trading_account_service import check_live_trading_allowed
 
 router = APIRouter(prefix="/auto-trader", tags=["auto_trader"])
 
@@ -29,271 +16,285 @@ def _db():
     return _database
 
 
-class SetBudgetRequest(BaseModel):
-    user_id: str = "default_user"
-    budget_usdt: float = Field(..., gt=0, description="Allocated budget in USDT (e.g. 500 for $500.00 USDT)")
+def _resolve_uid(user: Optional[Dict[str, Any]], fallback_user_id: Optional[str] = None) -> str:
+    if user and user.get("id"):
+        return user["id"]
+    if fallback_user_id:
+        return fallback_user_id
+    return "default_user"
 
 
-class SetCapitalRequest(BaseModel):
-    user_id: str = "default_user"
-    capital: float = Field(..., description="Fixed capital in USDT for AI trading")
+class AllocateRequest(BaseModel):
+    user_id: Optional[str] = None
+    amount: float = Field(..., gt=0, description="Capital to lock in INR or USDT")
+    currency: str = Field("INR", description="INR | USD | USDT")
+    mode: Optional[str] = Field(None, description="PAPER | LIVE")
+    user_confirmed: bool = Field(
+        False,
+        description="Explicit user confirmation required to authorize locking wallet capital into AI Trading",
+    )
 
-class SetCoinsRequest(BaseModel):
-    user_id: str = "default_user"
-    coins: List[str] = Field(..., description="List of coins/symbols to trade e.g. ['BTCUSDT', 'SOLUSDT']")
 
-class TradeCoinRequest(BaseModel):
-    user_id: str = "default_user"
-    symbol: str = Field(..., description="e.g. BTCUSDT")
-    side: Optional[str] = Field(None, description="Force BUY or SELL, or let AI decide")
+class WithdrawRequest(BaseModel):
+    user_id: Optional[str] = None
+    target: str = Field("CAPITAL", description="CAPITAL | PROFIT | ALL_AVAILABLE")
+    amount: Optional[float] = Field(None, gt=0, description="Amount to withdraw (omit for max available)")
+    currency: str = Field("INR", description="INR | USD | USDT")
+    mode: Optional[str] = Field(None, description="PAPER | LIVE")
+
+
+class ConfigUpdateRequest(BaseModel):
+    user_id: Optional[str] = None
+    execution_mode: Optional[str] = None
+    exchange_venue: Optional[str] = None
+    selection_mode: Optional[str] = None
+    manual_coins: Optional[List[str]] = None
+    use_trade_intelligence: Optional[bool] = None
+    use_llm_signals: Optional[bool] = None
+    ai_bearish_exit_enabled: Optional[bool] = None
+    display_currency: Optional[str] = None
+    scan_interval_seconds: Optional[int] = None
+    stop_loss_pct: Optional[float] = None
+    take_profit_pct: Optional[float] = None
+    trailing_stop_pct: Optional[float] = None
+    min_entry_score: Optional[int] = None
+    max_position_pct: Optional[float] = None
+    max_open_positions: Optional[int] = None
+    pause_exit_monitoring: Optional[bool] = None
+    stop_exit_monitoring: Optional[bool] = None
+
+
+class ControlRequest(BaseModel):
+    user_id: Optional[str] = None
+    action: str = Field(..., description="START | PAUSE | STOP")
+    close_positions: bool = False
+
 
 class RunCycleRequest(BaseModel):
-    user_id: str = "default_user"
-    symbols: Optional[List[str]] = None
-
-class AiToggleRequest(BaseModel):
-    user_id: str = "default_user"
-    enabled: bool
+    user_id: Optional[str] = None
 
 
-@router.post("/set-capital")
-async def set_capital(req: SetCapitalRequest):
-    """Set fixed capital for AI trading. Persists until user changes it and syncs with wallet balance."""
-    if req.capital < 10:
-        raise HTTPException(status_code=400, detail="Minimum capital is $10")
-    set_user_capital(req.user_id, req.capital)
-    
-    # Sync with ledger wallet: ensure user has at least this capital deposited
-    db = _db()
+class AnalyzeSymbolRequest(BaseModel):
+    user_id: Optional[str] = None
+    symbol: str
+    trigger_ai_signal: bool = True
+
+
+class ClosePositionRequest(BaseModel):
+    user_id: Optional[str] = None
+    symbol: str
+    mode: Optional[str] = None
+
+
+class ResetPaperRequest(BaseModel):
+    user_id: Optional[str] = None
+
+
+@router.get("/dashboard")
+async def get_dashboard(
+    user_id: Optional[str] = None,
+    refresh_scanner: bool = False,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Get complete live state strictly for the authenticated user's AI Automated Crypto Trading dashboard."""
+    uid = user["id"]
     try:
-        from services import wallet_service, ledger_service
-        bal = await wallet_service.get_balance(db, req.user_id, "USDT")
-        if bal["total"] < req.capital:
-            diff = req.capital - bal["total"]
-            import uuid
-            dep_id = str(uuid.uuid4())
-            # Record deposit in deposits table
-            wallet = await wallet_service.get_or_create_wallet(db, req.user_id)
-            try:
-                await db.deposits.insert_one({
-                    "id": dep_id,
-                    "user_id": req.user_id,
-                    "wallet_id": wallet["id"],
-                    "asset": "USDT",
-                    "amount": round(diff, 8),
-                    "fee": 0.0,
-                    "net_amount": round(diff, 8),
-                    "status": "CREDITED",
-                    "simulated": True,
-                    "tx_hash": f"SIM_CAP_{dep_id[:8].upper()}",
-                    "ledger_transaction_id": "",
-                    "created_at": datetime.now(tz=timezone.utc).isoformat(),
-                    "confirmed_at": datetime.now(tz=timezone.utc).isoformat(),
-                })
-            except Exception:
-                pass
-            ltx = await ledger_service.post_deposit(
-                db, req.user_id, "USDT", diff,
-                deposit_id=dep_id,
-                metadata={"note": f"AI Trader Capital Allocation ({req.capital} USDT)", "simulated": True, "wallet_id": wallet["id"]}
-            )
-            try:
-                await db.deposits.update_one({"id": dep_id}, {"$set": {"ledger_transaction_id": ltx["id"]}})
-            except Exception:
-                pass
-    except Exception as e:
-        print(f"[auto_trader] Wallet sync on set_capital: {e}")
-
-    return {"status": "ok", "user_id": req.user_id, "capital": get_user_capital(req.user_id)}
-
-
-@router.get("/capital")
-async def get_capital(user_id: str = "default_user"):
-    """Get current AI trading capital for a user."""
-    return {"status": "ok", "user_id": user_id, "capital": get_user_capital(user_id)}
-
-
-@router.get("/budget")
-async def get_budget(user_id: str = "default_user"):
-    """
-    Get user's allocated AI trading budget, active utilized capital,
-    remaining budget, and utilization percentage.
-    """
-    db = _db()
-    summary = await get_user_budget_summary(db, user_id)
-    return {"status": "ok", **summary}
-
-
-@router.post("/set-budget")
-async def set_budget(req: SetBudgetRequest):
-    """
-    Set the user's allocated AI trading budget in USDT (e.g. $500.00 USDT).
-    AI will strictly NEVER spend more than this amount.
-    """
-    db = _db()
-    summary = await set_user_budget(db, req.user_id, req.budget_usdt)
-    return {"status": "ok", "message": f"AI budget set to ${req.budget_usdt:,.2f} USDT", **summary}
-
-
-@router.post("/set-coins")
-async def set_coins(req: SetCoinsRequest):
-    """Set fixed coins for AI trading."""
-    if not req.coins or len(req.coins) == 0:
-        raise HTTPException(status_code=400, detail="At least one coin must be selected")
-    saved = set_user_coins(req.user_id, req.coins)
-    return {"status": "ok", "user_id": req.user_id, "coins": saved}
-
-
-@router.get("/coins")
-async def get_coins(user_id: str = "default_user"):
-    """Get list of active coins tracked by AI for user."""
-    return {"status": "ok", "user_id": user_id, "coins": get_user_coins(user_id), "available_coins": DEFAULT_COINS}
-
-
-@router.post("/toggle")
-async def toggle_ai(req: AiToggleRequest):
-    """Enable or disable AI auto trading for a user."""
-    set_ai_enabled(req.user_id, req.enabled)
-    return {"status": "ok", "user_id": req.user_id, "ai_enabled": req.enabled}
-
-
-@router.get("/status")
-async def get_status(user_id: str = "default_user"):
-    """
-    Full AI trader status:
-    - Live positions with P&L
-    - Recent trades (memory cache + DB)
-    - Budget allocation & utilization
-    - Selected coins
-    - AI enabled state
-    """
-    db = _db()
-    try:
-        capital = get_user_capital(user_id)
-        budget_info = await get_user_budget_summary(db, user_id)
-        
-        # Ensure wallet exists and is funded with at least the user's allocated capital
-        try:
-            from services import wallet_service
-            usdt_bal = await wallet_service.get_balance(db, user_id, "USDT")
-            cash_available = float(usdt_bal.get("available", 0.0))
-            cash_locked = float(usdt_bal.get("locked", 0.0))
-        except Exception as e:
-            print(f"[auto_trader] Wallet status error: {e}")
-            cash_available = 0.0
-            cash_locked = 0.0
-
-        positions = await get_live_positions_with_pnl(db, user_id)
-        trades = await get_auto_trader_trades(db, user_id)
-        ai_enabled = get_ai_enabled(user_id)
-        coins = get_user_coins(user_id)
-
-        total_pos_val = sum(p.get("current_value", 0) for p in positions)
-        total_unrealized = sum(p.get("unrealized_pnl", 0) for p in positions)
-
-        try:
-            all_pos = await db.positions.find({"user_id": user_id}, {"_id": 0}).to_list(100)
-            total_realized = sum(float(p.get("realized_pnl", 0)) for p in all_pos if p.get("status") == "CLOSED" or float(p.get("quantity", 0)) == 0)
-        except Exception:
-            total_realized = 0.0
-
-        return {
-            "status": "ok",
-            "user_id": user_id,
-            "ai_enabled": ai_enabled,
-            "capital": capital,
-            "budget": budget_info,
-            "coins": coins,
-            "available_coins": DEFAULT_COINS,
-            "cash_available": round(cash_available, 2),
-            "cash_locked": round(cash_locked, 2),
-            "position_value": round(total_pos_val, 2),
-            "total_portfolio": round(cash_available + cash_locked + total_pos_val, 2),
-            "total_unrealized_pnl": round(total_unrealized, 4),
-            "total_realized_pnl": round(total_realized, 4),
-            "positions": positions,
-            "recent_trades": trades[:50],
-            "trades": trades[:50],
-        }
+        return await engine.get_dashboard_state(_db(), uid, refresh_scanner=refresh_scanner)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/live-positions")
-async def live_positions(user_id: str = "default_user"):
-    """Get live positions with current prices and unrealized P&L."""
+@router.post("/allocate")
+async def allocate_capital(
+    req: AllocateRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Allocate and lock a fixed capital budget strictly from verified user wallet/sandbox funds."""
+    if not req.user_confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit user confirmation is required before locking wallet funds into AI trading.",
+        )
+    uid = user["id"]
     db = _db()
+    target_mode = (req.mode or "").upper()
+    if not target_mode:
+        cfg = await engine.get_or_create_config(db, uid)
+        target_mode = str(cfg.get("execution_mode", "PAPER")).upper()
+    if target_mode == "LIVE":
+        ok, _st, reason = await check_live_trading_allowed(db, uid)
+        if not ok:
+            raise HTTPException(status_code=403, detail=reason)
     try:
-        positions = await get_live_positions_with_pnl(db, user_id)
-        return {"status": "ok", "positions": positions}
+        res = await engine.allocate_capital(
+            db, uid, amount=req.amount, currency=req.currency, mode=target_mode
+        )
+        await emit_notification(
+            db,
+            user_id=uid,
+            kind="system",
+            event_type="CAPITAL_ALLOCATED",
+            category="SYSTEM",
+            title=f"[CAPITAL ALLOCATED] {req.currency.upper()} {req.amount:,.2f} ({target_mode})",
+            body="Explicitly authorized by user from SignalForge wallet/sandbox.",
+            status="INFO",
+            dedup_ttl=5.0,
+        )
+        return {"status": "ok", **res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/trade-coin")
-async def trade_coin(req: TradeCoinRequest):
-    """
-    Trigger AI analysis and trade on a specific coin.
-    Full pipeline: AI -> Risk Engine -> Order -> Execute -> Ledger -> Balance
-    """
-    db = _db()
-    symbol = req.symbol.upper()
-    if not symbol.endswith("USDT"):
-        symbol = symbol + "USDT"
+@router.post("/withdraw")
+async def withdraw_funds(
+    req: WithdrawRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Withdraw available uninvested capital and/or separated profit balance."""
+    uid = user["id"]
     try:
-        result = await run_ai_cycle(db, req.user_id, symbol, force_trade=req.side)
-        return {"status": "ok", "result": result}
+        res = await engine.withdraw_from_vault(
+            _db(), uid, target=req.target, amount=req.amount, currency=req.currency, mode=req.mode
+        )
+        return {"status": "ok", **res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/config")
+async def save_config(
+    req: ConfigUpdateRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Update coin selection mode, strategy parameters, and execution mode."""
+    uid = user["id"]
+    db = _db()
+    if req.execution_mode and req.execution_mode.upper() == "LIVE":
+        ok, _st, reason = await check_live_trading_allowed(db, uid)
+        if not ok:
+            raise HTTPException(status_code=403, detail=reason)
+    try:
+        cfg = await engine.update_config(db, uid, req.model_dump(exclude={"user_id"}))
+        return {"status": "ok", "config": cfg}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/control")
+async def control(
+    req: ControlRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Start, Pause, or Stop the automated AI trading engine."""
+    uid = user["id"]
+    db = _db()
+    if str(req.action or "").upper() == "START":
+        cfg = await engine.get_or_create_config(db, uid)
+        if str(cfg.get("execution_mode", "PAPER")).upper() == "LIVE":
+            ok, _st, reason = await check_live_trading_allowed(db, uid)
+            if not ok:
+                raise HTTPException(status_code=403, detail=reason)
+    try:
+        res = await engine.control_trader(
+            db, uid, action=req.action, close_positions=req.close_positions
+        )
+        return {"ok": True, **res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/run-cycle")
-async def run_cycle(req: RunCycleRequest):
-    """
-    Run AI scan on multiple coins.
-    Each coin goes through the full AI -> Risk -> Order -> Ledger pipeline.
-    """
+async def run_cycle(
+    req: RunCycleRequest = RunCycleRequest(),
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Immediately execute one full market analysis + SL/TP monitor + trade cycle."""
+    uid = user["id"]
     db = _db()
-    symbols = req.symbols or get_user_coins(req.user_id)
+    cfg = await engine.get_or_create_config(db, uid)
+    if str(cfg.get("execution_mode", "PAPER")).upper() == "LIVE":
+        ok, _st, reason = await check_live_trading_allowed(db, uid)
+        if not ok:
+            raise HTTPException(status_code=403, detail=reason)
     try:
-        results = await scan_coins(db, req.user_id, symbols)
-        actions = {r.get("action", "UNKNOWN") for r in results}
-        return {
-            "status": "ok",
-            "user_id": req.user_id,
-            "coins_scanned": len(symbols),
-            "results": results,
-            "summary": {
-                "buys": sum(1 for r in results if r.get("action") == "BUY"),
-                "sells": sum(1 for r in results if r.get("action") == "SELL"),
-                "holds": sum(1 for r in results if r.get("action") == "HOLD"),
-                "rejected": sum(1 for r in results if "REJECTED" in r.get("action", "")),
-            }
-        }
+        return await engine.run_trading_cycle(db, uid, manual_trigger=True)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/trades")
-async def get_trades(user_id: str = "default_user"):
-    """Get recent AI trade history (in-memory cache + persistent DB)."""
-    db = _db()
-    trades = await get_auto_trader_trades(db, user_id)
-    return {"status": "ok", "trades": trades, "count": len(trades)}
+@router.post("/refresh-scanner")
+async def refresh_scanner(
+    req: RunCycleRequest = RunCycleRequest(),
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Refresh live market & Trade AI Intelligence scanner rankings without trading."""
+    uid = user["id"]
+    try:
+        state = await engine.get_dashboard_state(_db(), uid, refresh_scanner=True)
+        return {"status": "ok", "scanner": state["scanner"], "selected_coins": state["selected_coins"]}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-class ResetRequest(BaseModel):
-    user_id: str = "default_user"
-    initial_usdt: float = 0.0
+@router.post("/analyze-symbol")
+async def analyze_symbol(
+    req: AnalyzeSymbolRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Run deep quantitative + Trade AI Intelligence signal evaluation for a single coin."""
+    uid = user["id"]
+    try:
+        db = _db()
+        cfg = await engine.get_or_create_config(db, uid)
+        eval_cfg = {**cfg, "use_trade_intelligence": True, "use_llm_signals": req.trigger_ai_signal}
+        res = await engine.evaluate_coin_opportunity(db, uid, req.symbol, eval_cfg)
+        return {"status": "ok", "analysis": res}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/reset")
-async def reset_trader(req: ResetRequest):
-    """
-    Completely wipe all trade history, open positions, ledger records, and balances to 0.
-    Gives a 100% clean slate to start from trade #1 with 0 trades.
-    """
-    db = _db()
-    res = await reset_all_user_trading_data(db, req.user_id, req.initial_usdt)
-    return res
+@router.post("/close-position")
+async def close_position(
+    req: ClosePositionRequest,
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Close a specific open AI position immediately."""
+    uid = user["id"]
+    try:
+        res = await engine.close_position_manual(_db(), uid, req.symbol, mode=req.mode)
+        return {"status": "ok", "result": res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
+
+@router.post("/reset-paper")
+async def reset_paper(
+    req: ResetPaperRequest = ResetPaperRequest(),
+    user: Dict[str, Any] = Depends(current_user),
+):
+    """Reset only the current user's PAPER AI Trading Sandbox vault and orders."""
+    uid = user["id"]
+    try:
+        return await engine.reset_paper_sandbox(_db(), uid)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/worker-status")
+async def worker_status():
+    """Return 24/7 independent background engine heartbeat and cloud persistence status."""
+    try:
+        status = await engine.get_worker_status(_db())
+        return {"status": "ok", **status}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

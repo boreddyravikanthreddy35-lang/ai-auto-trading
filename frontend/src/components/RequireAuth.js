@@ -1,6 +1,7 @@
 import React from "react";
 import { Navigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
+import { PolicyAcceptanceGate } from "@/components/PolicyAcceptanceGate";
 
 export function RequireAuth({ children }) {
   const { user, loading } = useAuth();
@@ -18,6 +19,9 @@ export function RequireAuth({ children }) {
   }
   if (!user || !hasToken) {
     return <Navigate to="/login" state={{ from: location }} replace />;
+  }
+  if (!user.policies_accepted) {
+    return <PolicyAcceptanceGate />;
   }
   return children;
 }
