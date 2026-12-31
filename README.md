@@ -454,9 +454,10 @@ This project is licensed under the **MIT License** — see [`LICENSE`](LICENSE) 
 
 ---
 
-## Developer & Contact
+## Developer & Contact 
 
 - **Developer:** Boreddy Naga Ravikanth Reddy
+- **Contact details:**boreddyravikanthreddy35@gmail.com,(or)boreddyravikanthreddy@gmail.com
 - **GitHub Profile:** [@boreddyravikanthreddy35-lang](https://github.com/boreddyravikanthreddy35-lang)
 - **Repository:** [boreddyravikanthreddy35-lang/ai-auto-trading](https://github.com/boreddyravikanthreddy35-lang/ai-auto-trading)
 - **Issues & Support:** Open an issue in the [GitHub Issues tracker](https://github.com/boreddyravikanthreddy35-lang/ai-auto-trading/issues)
